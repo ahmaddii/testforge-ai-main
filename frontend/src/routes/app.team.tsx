@@ -9,7 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { UsersRound, Trash2, FolderGit2, Shield, Check, Clock } from "lucide-react";
+import { UsersRound, Trash2, FolderGit2, Shield, Check, Clock, Copy, RefreshCw } from "lucide-react";
 
 export const Route = createFileRoute("/app/team")({
   component: TeamPage,
@@ -26,15 +26,20 @@ function TeamPage() {
   const [projectId, setProjectId] = useState<string>("all");
   const [submitting, setSubmitting] = useState(false);
 
+  const [refreshing, setRefreshing] = useState(false);
+
   const isWorkspaceOwner = user?.role === 'Owner' && (!user.workspaceOwnerId || user.workspaceOwnerId === user.id);
   const isOwnerOrManager = isWorkspaceOwner || user?.role === 'Manager';
 
-  const loadTeam = async () => {
+  const loadTeam = async (showSpinner = false) => {
+    if (showSpinner) setRefreshing(true);
     try {
       const data = await api.get("/team");
       setTeamRows(data || []);
     } catch (err: any) {
       toast.error(err.message || "Failed to load team");
+    } finally {
+      if (showSpinner) setRefreshing(false);
     }
   };
 
@@ -50,11 +55,10 @@ function TeamPage() {
         name:
           row.member_id === user?.id
             ? user?.name || "You"
-            : row.role === "Owner"
-              ? "Workspace Owner"
-              : row.owner_id === user?.id
-                ? "Invited Employee"
-                : "Team Member",
+            : row.member_name ||
+              (row.role === "Owner"
+                ? "Workspace Owner"
+                : row.email?.split("@")[0] || "Team Member"),
         email: row.email,
         role: row.role || "Member",
         status: row.status,
@@ -68,7 +72,7 @@ function TeamPage() {
   );
 
   const inviteMember = async () => {
-    if (!isWorkspaceOwner) return toast.error("Only the workspace owner can invite team members.");
+    if (!isOwnerOrManager) return toast.error("Only the workspace owner or QA Manager can invite team members.");
     if (!email.trim()) return toast.error("Please enter member email");
     setSubmitting(true);
     try {
@@ -78,19 +82,28 @@ function TeamPage() {
         project_id: projectId === "all" ? null : projectId,
       };
       const resp = await api.post("/team/invite", payload);
-      if (resp?.email_sent === false) {
-        toast.error(resp?.email_error || "Invite created but email was not sent. Check Supabase email settings.");
+      if (resp?.already_registered) {
+        toast.success("Invitation created! User already has a Speclane account — they can accept it in Team Access.");
+      } else if (resp?.email_sent === false) {
+        toast.warning(resp?.email_error || "Invitation created in workspace! Share the Team Access join link.");
       } else {
         toast.success("Invitation email sent successfully");
       }
       setEmail("");
       setProjectId("all");
       await loadTeam();
+      await fetchData();
     } catch (err: any) {
       toast.error(err.message || "Failed to send invite");
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const copyInviteLink = () => {
+    const joinUrl = `${window.location.origin}/app/team`;
+    navigator.clipboard.writeText(joinUrl);
+    toast.success("Workspace invite link copied to clipboard");
   };
 
   const acceptInvite = async (inviteId: string) => {
@@ -148,6 +161,16 @@ function TeamPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => loadTeam(true)}
+            disabled={refreshing}
+            className="h-8 rounded-full px-3 text-xs border-slate-200 dark:border-white/10"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 mr-1.5 ${refreshing ? "animate-spin" : ""}`} />
+            Refresh
+          </Button>
           <Badge variant="outline" className="px-3 py-1 text-xs font-semibold rounded-full border-primary/20 bg-primary/5 text-primary">
             <Shield className="w-3 h-3 mr-1" />
             Your Role: {user?.role || "Owner"}
@@ -160,8 +183,8 @@ function TeamPage() {
           <CardTitle className="text-lg font-bold text-slate-900 dark:text-white">Invite Team Member</CardTitle>
         </CardHeader>
         <CardContent className="pt-6 space-y-4">
-          {!isWorkspaceOwner && (
-            <p className="text-sm text-muted-foreground">Only the workspace owner can invite team members.</p>
+          {!isOwnerOrManager && (
+            <p className="text-sm text-muted-foreground">Only the workspace Owner or QA Manager can invite team members.</p>
           )}
           <div className="grid gap-3 sm:grid-cols-12 items-end">
             <div className="space-y-1 sm:col-span-5">
@@ -171,7 +194,7 @@ function TeamPage() {
                 placeholder="colleague@company.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                disabled={!isWorkspaceOwner}
+                disabled={!isOwnerOrManager}
                 className="h-10 rounded-xl bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10"
               />
             </div>
@@ -179,7 +202,7 @@ function TeamPage() {
             <div className="space-y-1 sm:col-span-3">
               <Label className="text-xs font-semibold text-slate-600 dark:text-white/70">Role</Label>
               <Select value={role} onValueChange={(v) => setRole(v as "Member" | "Manager")}>
-                <SelectTrigger disabled={!isWorkspaceOwner} className="h-10 rounded-xl bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10">
+                <SelectTrigger disabled={!isOwnerOrManager} className="h-10 rounded-xl bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10">
                   <SelectValue placeholder="Select role" />
                 </SelectTrigger>
                 <SelectContent className="bg-white dark:bg-[#14120B] border-slate-200 dark:border-white/10">
@@ -192,7 +215,7 @@ function TeamPage() {
             <div className="space-y-1 sm:col-span-4">
               <Label className="text-xs font-semibold text-slate-600 dark:text-white/70">Project Access Scope</Label>
               <Select value={projectId} onValueChange={setProjectId}>
-                <SelectTrigger disabled={!isWorkspaceOwner} className="h-10 rounded-xl bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10">
+                <SelectTrigger disabled={!isOwnerOrManager} className="h-10 rounded-xl bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10">
                   <SelectValue placeholder="Select scope" />
                 </SelectTrigger>
                 <SelectContent className="bg-white dark:bg-[#14120B] border-slate-200 dark:border-white/10">
@@ -210,7 +233,7 @@ function TeamPage() {
           <div className="flex justify-end pt-2">
             <Button
               onClick={inviteMember}
-              disabled={submitting || !isWorkspaceOwner}
+              disabled={submitting || !isOwnerOrManager}
               className="gradient-bg text-primary-foreground font-semibold rounded-full h-10 px-8 shadow-none"
             >
               {submitting ? "Sending Invite..." : "Send Invitation"}
@@ -300,6 +323,20 @@ function TeamPage() {
                 {member.canAccept && (
                   <Button size="sm" onClick={() => acceptInvite(member.id)} className="h-8 rounded-lg">
                     Accept Invite
+                  </Button>
+                )}
+
+                {/* Copy invite link for pending invites */}
+                {member.status === "pending" && isOwnerOrManager && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={copyInviteLink}
+                    className="h-8 rounded-lg text-xs border-slate-200 dark:border-white/10"
+                    title="Copy workspace join link"
+                  >
+                    <Copy className="w-3.5 h-3.5 mr-1.5" />
+                    Copy Link
                   </Button>
                 )}
 

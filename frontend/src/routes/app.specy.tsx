@@ -1,32 +1,34 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useState, useRef, useEffect } from "react";
+import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   ArrowUp,
-  FolderKanban,
+  BookOpen,
   Bug,
-  Play,
-  Search,
-  ShieldCheck,
-  LoaderCircle,
-  RefreshCw,
-  FileText,
-  FlaskConical,
-  Layers,
+  Check,
   ChevronDown,
   ChevronUp,
-  SlidersHorizontal,
-  Plus,
-  ArrowLeft,
-  Check,
-  UploadCloud,
   Copy,
-  LogOut,
-  Paperclip,
+  Download,
+  FileText,
+  FlaskConical,
+  FolderKanban,
   Globe,
-  Trash2,
+  Layers,
+  LoaderCircle,
+  Maximize2,
+  Paperclip,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  UploadCloud,
   X,
 } from "lucide-react";
-import { api, API_BASE, getHeaders } from "@/lib/api";
+import { API_BASE, api, getHeaders } from "@/lib/api";
 import { useApp } from "@/lib/store";
 import {
   Select,
@@ -38,53 +40,14 @@ import {
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogHeader,
   DialogTitle,
-  DialogDescription,
 } from "@/components/ui/dialog";
 import { toast } from "sonner";
-import { Skeleton } from "@/components/ui/skeleton";
 import GrayAgent from "./Gray-agent";
-
-function MarkdownContent({ content }: { content: string }) {
-  const paragraphs = content.split('\n\n');
-  return (
-    <div className="space-y-3">
-      {paragraphs.map((p, idx) => {
-        const trimmed = p.trim();
-        if (trimmed.startsWith('### ')) {
-          return <h3 key={idx} className="text-base font-bold text-white mt-3 mb-1">{trimmed.replace(/^###\s+/, '')}</h3>;
-        }
-        if (trimmed.startsWith('## ')) {
-          return <h2 key={idx} className="text-lg font-bold text-white mt-4 mb-2">{trimmed.replace(/^##\s+/, '')}</h2>;
-        }
-        if (trimmed.startsWith('# ')) {
-          return <h1 key={idx} className="text-xl font-bold text-white mt-5 mb-2">{trimmed.replace(/^#\s+/, '')}</h1>;
-        }
-        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-          const items = trimmed.split('\n').filter(Boolean);
-          return (
-            <ul key={idx} className="list-disc list-inside space-y-1 text-zinc-300">
-              {items.map((item, iIdx) => (
-                <li key={iIdx}>{item.replace(/^[-*]\s+/, '')}</li>
-              ))}
-            </ul>
-          );
-        }
-        return <p key={idx} className="text-zinc-200 leading-relaxed whitespace-pre-wrap">{trimmed}</p>;
-      })}
-    </div>
-  );
-}
 
 export const Route = createFileRoute("/app/specy")({
   component: SpecyPage,
@@ -96,6 +59,7 @@ export type SpecySource = {
   source_type:
     | "requirement"
     | "test_case"
+    | "bdd_scenario"
     | "test_plan"
     | "defect"
     | "execution_run"
@@ -103,6 +67,17 @@ export type SpecySource = {
   similarity: number;
   project_id?: string | null;
   snippet?: string;
+};
+
+type LiveInspectionMeta = {
+  url: string;
+  status: number | null;
+  loadTimeMs: number;
+  consoleErrorsCount: number;
+  failedRequestsCount: number;
+  inputsCount: number;
+  buttonsCount: number;
+  screenshot_url?: string;
 };
 
 type Message = {
@@ -113,47 +88,296 @@ type Message = {
   isError?: boolean;
   rawInput?: string;
   execution_run?: any;
+  screenshot_url?: string | null;
+  live_inspection?: LiveInspectionMeta | null;
+  suggested_actions?: Array<{ label: string; prompt: string }>;
 };
 
-type HistorySession = {
-  id: string;
-  title: string;
-  updated_at?: string;
-  created_at?: string;
-  project_id?: string | null;
-  messages?: Message[];
-};
+function resolveAssetUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  if (/^https?:\/\//i.test(rawUrl) || rawUrl.startsWith("data:")) return rawUrl;
+  const apiOrigin = API_BASE.replace(/\/api\/?$/, "");
+  return rawUrl.startsWith("/") ? `${apiOrigin}${rawUrl}` : `${apiOrigin}/${rawUrl}`;
+}
 
-const defaultStarterPrompts = [
-  {
-    title: "Run all pending test cases",
-    description: "Run pending tests in the configured environment",
-    prompt: "Run all pending test cases for the current project",
-    icon: Play,
-  },
-  {
-    title: "Investigate test failures",
-    description: "Trace recent failures to execution logs and related project data",
-    prompt: "Why are my tests failing?",
-    icon: Bug,
-  },
-  {
-    title: "Generate test cases",
-    description: "Create positive, negative, and edge cases from project requirements",
-    prompt:
-      "Generate test cases for the current project's requirements, including positive, negative, and edge cases.",
-    icon: Search,
-  },
-  {
-    title: "Find coverage gaps",
-    description: "Find project requirements and edge cases that lack test coverage",
-    prompt:
-      "Review test coverage for the current project and identify requirements or edge cases without enough coverage.",
-    icon: FolderKanban,
-  },
-];
+function renderInlineMarkdown(text: string): ReactNode[] {
+  const tokenRegex = /(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)/g;
+  const parts = text.split(tokenRegex);
 
-const ACTIVE_SPECY_SESSION_KEY = "speclane_specy_active_session";
+  return parts.map((part, idx) => {
+    if (!part) return null;
+
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold text-white">
+          {renderInlineMarkdown(part.slice(2, -2))}
+        </strong>
+      );
+    }
+
+    if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+      return (
+        <em key={idx} className="italic text-zinc-200">
+          {part.slice(1, -1)}
+        </em>
+      );
+    }
+
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code
+          key={idx}
+          className="px-1.5 py-0.5 mx-0.5 rounded-md bg-white/[0.08] border border-white/10 font-mono text-[12px] text-amber-200"
+        >
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+
+    const linkMatch = part.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+    if (linkMatch) {
+      const [, label, href] = linkMatch;
+      const isInternal = href.startsWith("/");
+      if (isInternal) {
+        return (
+          <Link
+            key={idx}
+            to={href as any}
+            className="text-emerald-400 hover:text-emerald-300 underline underline-offset-4 font-medium transition-colors"
+          >
+            {label}
+          </Link>
+        );
+      }
+      return (
+        <a
+          key={idx}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-emerald-400 hover:text-emerald-300 underline underline-offset-4 font-medium transition-colors"
+        >
+          {label}
+        </a>
+      );
+    }
+
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
+}
+
+function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
+  const [copied, setCopied] = useState(false);
+  const isGherkin = lang.toLowerCase() === "gherkin" || /^\s*Feature:/m.test(code);
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(code);
+    setCopied(true);
+    toast.success("Code copied");
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-[#0d0c08] overflow-hidden my-2">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-white/[0.03] border-b border-white/[0.06] text-[11px] text-zinc-400">
+        <span className="font-mono uppercase tracking-wider">{lang || (isGherkin ? "gherkin" : "code")}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          className="flex items-center gap-1 text-zinc-400 hover:text-white transition-colors"
+        >
+          {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+          <span>{copied ? "Copied" : "Copy"}</span>
+        </button>
+      </div>
+      <pre className="p-3.5 overflow-x-auto text-xs font-mono leading-relaxed text-zinc-200">
+        {isGherkin
+          ? code.split("\n").map((line, i) => {
+              const trimmed = line.trim();
+              let cls = "text-zinc-200";
+              if (trimmed.startsWith("Feature:")) cls = "text-amber-300 font-semibold";
+              else if (trimmed.startsWith("Scenario")) cls = "text-sky-300 font-semibold";
+              else if (/^(Given|When|Then|And|But)\b/.test(trimmed)) cls = "text-emerald-300";
+              return (
+                <div key={i} className={cls}>
+                  {line || " "}
+                </div>
+              );
+            })
+          : code}
+      </pre>
+    </div>
+  );
+}
+
+function MarkdownContent({ content }: { content: string }) {
+  const blocks: ReactNode[] = [];
+  const lines = content.split("\n");
+  let i = 0;
+  let blockKey = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    if (trimmed.startsWith("```")) {
+      const lang = trimmed.slice(3).trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      i++;
+      blocks.push(<CodeBlockCard key={blockKey++} lang={lang} code={codeLines.join("\n")} />);
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^[-*_]{3,}$/.test(trimmed)) {
+      blocks.push(<hr key={blockKey++} className="border-white/[0.08] my-3" />);
+      i++;
+      continue;
+    }
+
+    // Headings
+    const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const text = headingMatch[2];
+      const cls =
+        level === 1
+          ? "text-lg font-bold text-white mt-3 mb-1"
+          : level === 2
+          ? "text-base font-bold text-white mt-3 mb-1"
+          : level === 3
+          ? "text-sm font-bold text-white mt-2.5 mb-1"
+          : "text-xs font-bold uppercase tracking-wider text-zinc-300 mt-2 mb-1";
+      blocks.push(
+        <div key={blockKey++} className={cls}>
+          {renderInlineMarkdown(text)}
+        </div>,
+      );
+      i++;
+      continue;
+    }
+
+    // Markdown table
+    if (trimmed.startsWith("|") && i + 1 < lines.length && /^\|?[\s:-]+\|/.test(lines[i + 1].trim())) {
+      const parseRow = (rowStr: string) =>
+        rowStr
+          .trim()
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+
+      const headers = parseRow(trimmed);
+      i += 2; // skip header + separator
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        rows.push(parseRow(lines[i]));
+        i++;
+      }
+
+      blocks.push(
+        <div key={blockKey++} className="overflow-x-auto rounded-xl border border-white/10 my-2">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead className="bg-white/[0.04] border-b border-white/10 text-zinc-300">
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th key={hIdx} className="px-3 py-2 font-semibold whitespace-nowrap">
+                    {renderInlineMarkdown(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/[0.06]">
+              {rows.map((row, rIdx) => (
+                <tr key={rIdx} className="hover:bg-white/[0.02]">
+                  {headers.map((_, cIdx) => (
+                    <td key={cIdx} className="px-3 py-2 text-zinc-300 align-top">
+                      {renderInlineMarkdown(row[cIdx] || "")}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
+    // Unordered list
+    if (/^[-*]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        items.push(lines[i].trim().replace(/^[-*]\s+/, ""));
+        i++;
+      }
+      blocks.push(
+        <ul key={blockKey++} className="list-disc pl-5 space-y-1.5 text-zinc-200">
+          {items.map((item, idx) => (
+            <li key={idx} className="leading-relaxed">
+              {renderInlineMarkdown(item)}
+            </li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    // Ordered list
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        items.push(lines[i].trim().replace(/^\d+\.\s+/, ""));
+        i++;
+      }
+      blocks.push(
+        <ol key={blockKey++} className="list-decimal pl-5 space-y-1.5 text-zinc-200">
+          {items.map((item, idx) => (
+            <li key={idx} className="leading-relaxed">
+              {renderInlineMarkdown(item)}
+            </li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    // Paragraph (consume consecutive plain lines)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() !== "" &&
+      !lines[i].trim().startsWith("```") &&
+      !lines[i].trim().startsWith("#") &&
+      !/^[-*_]{3,}$/.test(lines[i].trim()) &&
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(lines[i].trim().startsWith("|") && i + 1 < lines.length && /^\|?[\s:-]+\|/.test(lines[i + 1].trim()))
+    ) {
+      paraLines.push(lines[i].trim());
+      i++;
+    }
+
+    blocks.push(
+      <p key={blockKey++} className="text-zinc-200 leading-relaxed whitespace-pre-wrap">
+        {renderInlineMarkdown(paraLines.join("\n"))}
+      </p>,
+    );
+  }
+
+  return <div className="space-y-2.5">{blocks}</div>;
+}
 
 function getSourceConfig(sourceType: string) {
   switch (sourceType) {
@@ -161,70 +385,57 @@ function getSourceConfig(sourceType: string) {
       return {
         label: "Requirement",
         icon: FileText,
-        badgeClass: "bg-blue-500/10 text-blue-400 border-blue-500/20",
         href: "/app/requirements" as const,
       };
     case "test_case":
       return {
         label: "Test Case",
         icon: FlaskConical,
-        badgeClass: "bg-emerald-500/10 text-emerald-400 border-emerald-500/20",
         href: "/app/test-cases" as const,
+      };
+    case "bdd_scenario":
+      return {
+        label: "BDD Scenario",
+        icon: BookOpen,
+        href: "/app/bdd-scenarios" as const,
       };
     case "test_plan":
       return {
         label: "Test Plan",
         icon: Layers,
-        badgeClass: "bg-purple-500/10 text-purple-400 border-purple-500/20",
         href: "/app/test-plans" as const,
       };
     case "defect":
       return {
         label: "Defect",
         icon: Bug,
-        badgeClass: "bg-rose-500/10 text-rose-400 border-rose-500/20",
         href: "/app/defects" as const,
       };
     case "execution_run":
       return {
         label: "Execution Run",
         icon: Play,
-        badgeClass: "bg-amber-500/10 text-amber-400 border-amber-500/20",
         href: "/app/executed-tests" as const,
       };
     default:
       return {
         label: sourceType,
         icon: ShieldCheck,
-        badgeClass: "bg-zinc-800 text-zinc-300 border-zinc-700",
         href: "/app/specy" as const,
       };
   }
 }
 
-function SpecyLogoGlyph({ className = "w-4 h-4" }: { className?: string }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      className={className}
-      xmlns="http://www.w3.org/2000/svg"
-    >
-      <path d="M12 4.2L3.2 19.5h17.6L12 4.2z" />
-    </svg>
-  );
-}
-
 function SpecyPage() {
   const navigate = useNavigate();
-  const user = useApp((s) => s.user);
   const projects = useApp((s) => s.projects);
   const requirements = useApp((s) => s.requirements);
   const testCases = useApp((s) => s.testCases);
+  const bddScenarios = useApp((s) => s.bddScenarios);
   const testPlans = useApp((s) => s.testPlans);
   const defects = useApp((s) => s.defects);
   const executionRuns = useApp((s) => s.executionRuns);
-  const workspaceLoading = useApp((s) => s.loading);
+  const environments = useApp((s) => s.environments);
 
   const [selectedProjectId, setSelectedProjectId] = useState<string>("all");
   const [input, setInput] = useState("");
@@ -235,196 +446,133 @@ function SpecyPage() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [expandedSources, setExpandedSources] = useState<Record<number, boolean>>({});
 
-  // Layout & session controls
-  const [toolsOpen, setToolsOpen] = useState(false);
-  const [activeHistoryId, setActiveHistoryId] = useState<string>("");
-  const [chatHistories, setChatHistories] = useState<HistorySession[]>([]);
-  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
-  const isPageLoading = isLoadingHistory || workspaceLoading;
+  // Tools drawer & modals
+  const [toolsOpen, setToolsOpen] = useState(true);
+  const [carouselPaused, setCarouselPaused] = useState(false);
+  const [showAttachModal, setShowAttachModal] = useState(false);
+  const [showUrlModal, setShowUrlModal] = useState(false);
+  const [urlInput, setUrlInput] = useState("");
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
+  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
-  // QA tools toggle
   const [qaTools, setQaTools] = useState({
     playwrightRunner: true,
     defectInvestigator: true,
     ragGrounding: true,
   });
 
-  // Modals
-  const [showAttachModal, setShowAttachModal] = useState(false);
-  const [showUrlModal, setShowUrlModal] = useState(false);
-  const [urlInput, setUrlInput] = useState("");
-  const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
-
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const sessionSaveQueue = useRef<Map<string, Promise<void>>>(new Map());
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Load chat sessions from backend DB on mount
+  // Auto-select single project cleanly without touching any old chat sessions
   useEffect(() => {
-    let isMounted = true;
-    async function loadSessions() {
-      setIsLoadingHistory(true);
-      try {
-        const res: any = await api.get("/specy-agent/sessions");
-        if (isMounted && res?.sessions && Array.isArray(res.sessions)) {
-          setChatHistories(res.sessions);
-          try {
-            localStorage.setItem("speclane_specy_history", JSON.stringify(res.sessions));
-          } catch (_) {}
-          const savedActiveId = localStorage.getItem(ACTIVE_SPECY_SESSION_KEY);
-          const activeSession = res.sessions.find((session: HistorySession) => session.id === savedActiveId);
-          if (activeSession) {
-            const fullSession: any = await api.get(`/specy-agent/sessions/${activeSession.id}`);
-            if (isMounted && fullSession?.session) {
-              setActiveHistoryId(activeSession.id);
-              setMessages(Array.isArray(fullSession.session.messages) ? fullSession.session.messages : []);
-              if (fullSession.session.project_id) setSelectedProjectId(fullSession.session.project_id);
-            }
-          }
-          return;
-        }
-      } catch (err) {
-        console.warn("Falling back to local storage sessions:", err);
-      } finally {
-        if (isMounted) setIsLoadingHistory(false);
-      }
-
-      // Fallback to localStorage
-      try {
-        const stored = localStorage.getItem("speclane_specy_history");
-        if (stored && isMounted) {
-          const sessions = JSON.parse(stored) as HistorySession[];
-          setChatHistories(sessions);
-          const savedActiveId = localStorage.getItem(ACTIVE_SPECY_SESSION_KEY);
-          const activeSession = sessions.find((session) => session.id === savedActiveId);
-          if (activeSession?.messages) {
-            setActiveHistoryId(activeSession.id);
-            setMessages(activeSession.messages);
-            if (activeSession.project_id) setSelectedProjectId(activeSession.project_id);
-          }
-        }
-      } catch (_) {}
+    if (selectedProjectId === "all" && projects.length === 1) {
+      setSelectedProjectId(projects[0].id);
     }
-
-    loadSessions();
-    return () => {
-      isMounted = false;
-    };
-  }, []);
+  }, [projects, selectedProjectId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, executionProgress, loading]);
+
+  const selectedProject = useMemo(
+    () => projects.find((p) => p.id === selectedProjectId) || null,
+    [projects, selectedProjectId],
+  );
+
+  const projectEnvironments = useMemo(() => {
+    if (!selectedProjectId || selectedProjectId === "all") return environments;
+    const filtered = environments.filter((e) => e.project_id === selectedProjectId);
+    return filtered.length > 0 ? filtered : environments;
+  }, [environments, selectedProjectId]);
+
+  const primaryCarouselActions = useMemo(
+    () => [
+      {
+        title: "Run Automated Suite",
+        description: "Execute test cases live via real Playwright Chromium & record evidence",
+        prompt: selectedProject
+          ? `Run all test cases for ${selectedProject.name}`
+          : "Run all test cases for the current project",
+        icon: Play,
+        action: "send" as const,
+      },
+      {
+        title: "Inspect Live Website URL",
+        description: "Launch browser, check console/network errors, DOM & Gemini Vision audit",
+        prompt: "",
+        icon: Globe,
+        action: "open_url_modal" as const,
+      },
+      {
+        title: "Investigate Failures Forensically",
+        description: "Trace failed Playwright steps, screenshots & root causes across runs",
+        prompt: "Why did my recent tests fail? Investigate the saved evidence and root causes.",
+        icon: Bug,
+        action: "send" as const,
+      },
+    ],
+    [selectedProject],
+  );
+
+  const sidebarQuickActions = useMemo(
+    () => [
+      {
+        title: "AI Test Review & Quality Audit",
+        description: "Detect duplicates, coverage gaps & optimization suggestions",
+        prompt: selectedProject
+          ? `Review test cases for ${selectedProject.name} for duplicates, quality issues, and missing scenarios`
+          : "Review my test cases for duplicates, quality issues, and missing scenarios",
+        icon: Sparkles,
+        action: "send" as const,
+      },
+      {
+        title: "Generate BDD Gherkin Scenarios",
+        description: "Synthesize & save Given/When/Then scenarios into BDD repo",
+        prompt: selectedProject
+          ? `Generate BDD Gherkin scenarios for ${selectedProject.name}`
+          : "Generate BDD Gherkin scenarios for the current project's requirements",
+        icon: BookOpen,
+        action: "send" as const,
+      },
+      {
+        title: "Log Defect Autonomously",
+        description: "Create & auto-link a tracked defect from chat",
+        prompt: "Log a high severity defect: ",
+        icon: ShieldAlert,
+        action: "prefill" as const,
+      },
+    ],
+    [selectedProject],
+  );
+
+  function handleStarterAction(item: {
+    action: "send" | "open_url_modal" | "prefill";
+    prompt: string;
+  }) {
+    if (item.action === "open_url_modal") {
+      setShowUrlModal(true);
+    } else if (item.action === "prefill") {
+      setInput(item.prompt);
+      textareaRef.current?.focus();
+    } else {
+      void sendMessage(item.prompt);
+    }
+  }
+
+  function resetSession() {
+    setMessages([]);
+    setInput("");
+    setExecutionProgress(null);
+    textareaRef.current?.focus();
+  }
 
   function toggleSources(idx: number) {
     setExpandedSources((prev) => ({
       ...prev,
       [idx]: !prev[idx],
     }));
-  }
-
-  function startNewChat() {
-    setMessages([]);
-    setInput("");
-    setActiveHistoryId("");
-    localStorage.removeItem(ACTIVE_SPECY_SESSION_KEY);
-    textareaRef.current?.focus();
-  }
-
-  // Load full session from backend DB
-  async function selectHistory(item: HistorySession) {
-    if (activeHistoryId === item.id) return;
-    setActiveHistoryId(item.id);
-    localStorage.setItem(ACTIVE_SPECY_SESSION_KEY, item.id);
-
-    // If session already has cached messages in state
-    if (item.messages && item.messages.length > 0) {
-      setMessages(item.messages);
-      if (item.project_id) setSelectedProjectId(item.project_id);
-      return;
-    }
-
-    try {
-      const res: any = await api.get(`/specy-agent/sessions/${item.id}`);
-      if (res?.session?.messages) {
-        setMessages(res.session.messages);
-        if (res.session.project_id) {
-          setSelectedProjectId(res.session.project_id);
-        }
-        // Update local memory cache with full messages
-        setChatHistories((prev) =>
-          prev.map((h) => (h.id === item.id ? { ...h, messages: res.session.messages } : h))
-        );
-      }
-    } catch (err) {
-      console.error("Failed to load session:", err);
-      toast.error("Could not load chat messages from server");
-    }
-  }
-
-  // Delete chat session from backend DB and UI
-  async function deleteHistory(id: string, e: React.MouseEvent) {
-    e.stopPropagation();
-    // Optimistically remove from state
-    setChatHistories((prev) => prev.filter((h) => h.id !== id));
-    if (activeHistoryId === id) {
-      startNewChat();
-    }
-    try {
-      await api.delete(`/specy-agent/sessions/${id}`);
-      // Update local storage cache
-      try {
-        const stored = localStorage.getItem("speclane_specy_history");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          localStorage.setItem(
-            "speclane_specy_history",
-            JSON.stringify(parsed.filter((s: any) => s.id !== id))
-          );
-        }
-      } catch (_) {}
-      toast.success("Chat deleted from history");
-    } catch (err) {
-      console.error("Failed to delete chat session:", err);
-      toast.error("Failed to delete chat from database");
-    }
-  }
-
-  // Save conversation session to backend DB
-  async function persistSession(sessionId: string, title: string, updatedMessages: Message[]) {
-    try {
-      const stored = JSON.parse(localStorage.getItem("speclane_specy_history") || "[]") as HistorySession[];
-      const cachedSession: HistorySession = {
-        ...(stored.find((session) => session.id === sessionId) || {}),
-        id: sessionId,
-        title,
-        messages: updatedMessages,
-        project_id: selectedProjectId === "all" ? null : selectedProjectId,
-        updated_at: new Date().toISOString(),
-      };
-      localStorage.setItem(
-        "speclane_specy_history",
-        JSON.stringify([cachedSession, ...stored.filter((session) => session.id !== sessionId)]),
-      );
-    } catch (err) {
-      console.warn("Failed to update local Specy chat cache:", err);
-    }
-
-    const previousSave = sessionSaveQueue.current.get(sessionId) || Promise.resolve();
-    const nextSave = previousSave.catch(() => {}).then(async () => {
-      try {
-        await api.post("/specy-agent/sessions", {
-          id: sessionId,
-          title,
-          messages: updatedMessages,
-          project_id: selectedProjectId === "all" ? null : selectedProjectId,
-        });
-      } catch (err) {
-        console.warn("Failed to persist session to database:", err);
-      }
-    });
-    sessionSaveQueue.current.set(sessionId, nextSave);
-    await nextSave;
   }
 
   async function handleSync() {
@@ -457,57 +605,22 @@ function SpecyPage() {
     const message = text.trim();
     if (!message || loading) return;
 
+    const historySnapshot = messages.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
     const userMsg: Message = { role: "user", content: message };
     const newMessages = [...messages, userMsg];
     setMessages(newMessages);
     setInput("");
     setLoading(true);
-
-    const sessionId = activeHistoryId || `specy-${Date.now()}`;
-    localStorage.setItem(ACTIVE_SPECY_SESSION_KEY, sessionId);
-    const sessionTitle =
-      chatHistories.find((h) => h.id === sessionId)?.title ||
-      (message.length > 34 ? `${message.substring(0, 32)}…` : message);
-
-    if (!activeHistoryId) {
-      setActiveHistoryId(sessionId);
-    }
-
-    // Optimistically update sidebar
-    setChatHistories((prev) => {
-      const exists = prev.find((h) => h.id === sessionId);
-      if (exists) {
-        return prev.map((h) =>
-          h.id === sessionId ? { ...h, messages: newMessages, updated_at: new Date().toISOString() } : h
-        );
-      }
-      return [
-        {
-          id: sessionId,
-          title: sessionTitle,
-          updated_at: new Date().toISOString(),
-          messages: newMessages,
-          project_id: selectedProjectId === "all" ? null : selectedProjectId,
-        },
-        ...prev,
-      ];
-    });
-
-    // Save initial user message to DB
-    void persistSession(sessionId, sessionTitle, newMessages);
-
-    const isExecution = qaTools.playwrightRunner &&
-      /\b(run|execute|trigger|start|launch|test)\b/i.test(message) &&
-      /\b(pending|tests|test cases|all cases|suite|smoke tests)\b/i.test(message) &&
-      !/\b(do not|don't|never|without|stop|no|avoid)\s+(run|execute|trigger|start|launch|test)\b/i.test(message);
-
-    if (isExecution) {
-      setExecutionProgress("Initializing Playwright test runner...");
-    }
+    setExecutionProgress("Connecting to Specy autonomous agent…");
 
     try {
       const payload: Record<string, any> = {
         message,
+        history: historySnapshot,
         qa_tools: {
           playwright_runner: qaTools.playwrightRunner,
           defect_investigator: qaTools.defectInvestigator,
@@ -518,119 +631,60 @@ function SpecyPage() {
         payload.project_id = selectedProjectId;
       }
 
-      if (isExecution) {
-          const headers = await getHeaders();
-          const response = await fetch(`${API_BASE}/specy-agent/chat?stream=true`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify(payload),
-          });
-
-          if (!response.ok || !response.headers.get("content-type")?.includes("text/event-stream")) {
-            const errorBody = await response.json().catch(() => null);
-            throw new Error(errorBody?.error || `Execution request failed (${response.status}).`);
-          }
-          {
-            const reader = response.body?.getReader();
-            const decoder = new TextDecoder();
-            let finalReply = "";
-            let finalRun: any = null;
-            let finalSources: any[] = [];
-
-            if (reader) {
-              let buffer = "";
-              while (true) {
-                const { value, done } = await reader.read();
-                if (done) break;
-                buffer += decoder.decode(value, { stream: true });
-
-                const lines = buffer.split("\n\n");
-                buffer = lines.pop() || "";
-
-                for (const block of lines) {
-                  const line = block.trim();
-                  if (line.startsWith("data: ")) {
-                    try {
-                      const event = JSON.parse(line.replace("data: ", ""));
-                      if (
-                        event.type === "init" ||
-                        event.type === "progress" ||
-                        event.type === "step" ||
-                        event.type === "case_start" ||
-                        event.type === "case_complete"
-                      ) {
-                        setExecutionProgress(event.message);
-                      } else if (event.type === "complete") {
-                        finalReply = event.reply;
-                        finalRun = event.execution_run;
-                        finalSources = event.sources || [];
-                        setExecutionProgress(null);
-                      } else if (event.type === "error") {
-                        throw new Error(event.error);
-                      }
-                    } catch (e: any) {
-                      if (e.message && !line.includes("complete")) {
-                        throw e;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-
-            if (finalReply) {
-              const assistantMsg: Message = {
-                role: "assistant",
-                content: finalReply,
-                sources: finalSources,
-                execution_run: finalRun,
-              };
-              const completedMessages = [...newMessages, assistantMsg];
-              setMessages(completedMessages);
-              void persistSession(sessionId, sessionTitle, completedMessages);
-              useApp.getState().fetchData();
-              return;
-            }
-            throw new Error("Playwright execution stream ended before it returned results.");
-          }
-      }
-
-      // Standard chat streams user-facing work updates while RAG and the model run.
-      const chatHeaders = await getHeaders();
-      const chatResponse = await fetch(`${API_BASE}/specy-agent/chat?stream=true`, {
+      const headers = await getHeaders();
+      const response = await fetch(`${API_BASE}/specy-agent/chat?stream=true`, {
         method: "POST",
-        headers: chatHeaders,
+        headers,
         body: JSON.stringify(payload),
       });
-      let result: any;
-      if (chatResponse.headers.get("content-type")?.includes("text/event-stream")) {
-        const reader = chatResponse.body?.getReader();
+
+      if (!response.ok) {
+        const errorBody = await response.json().catch(() => null);
+        throw new Error(errorBody?.error || `Specy request failed (${response.status}).`);
+      }
+
+      let result: any = null;
+      const contentType = response.headers.get("content-type") || "";
+
+      if (contentType.includes("text/event-stream")) {
+        const reader = response.body?.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        let streamedResult: any = null;
+
         if (reader) {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
+
             const blocks = buffer.split("\n\n");
             buffer = blocks.pop() || "";
+
             for (const block of blocks) {
-              const dataLine = block.split("\n").find((line) => line.startsWith("data: "));
+              const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
               if (!dataLine) continue;
               const event = JSON.parse(dataLine.slice(6));
-              if (event.type === "progress") setExecutionProgress(event.message);
-              else if (event.type === "complete") streamedResult = event;
-              else if (event.type === "error") throw new Error(event.error || "Specy could not complete this request.");
+              if (
+                event.type === "init" ||
+                event.type === "progress" ||
+                event.type === "step" ||
+                event.type === "case_start" ||
+                event.type === "case_complete"
+              ) {
+                setExecutionProgress(event.message);
+              } else if (event.type === "complete") {
+                result = event;
+              } else if (event.type === "error") {
+                throw new Error(event.error || "Specy could not complete this action.");
+              }
             }
           }
         }
-        if (!streamedResult) throw new Error("Specy’s response stream ended before an answer arrived.");
-        result = streamedResult;
-        setExecutionProgress(null);
+        if (!result) {
+          throw new Error("Specy response stream ended before completion.");
+        }
       } else {
-        result = await chatResponse.json().catch(() => null);
-        if (!chatResponse.ok) throw new Error(result?.error || `Chat request failed (${chatResponse.status}).`);
+        result = await response.json().catch(() => null);
       }
 
       const reply =
@@ -645,13 +699,14 @@ function SpecyPage() {
         sources: Array.isArray(result?.sources) ? result.sources : [],
         model_used: result?.model_used || null,
         execution_run: result?.execution_run || null,
+        screenshot_url: result?.screenshot_url || result?.live_inspection?.screenshot_url || null,
+        live_inspection: result?.live_inspection || null,
+        suggested_actions: Array.isArray(result?.suggested_actions) ? result.suggested_actions : [],
       };
 
-      const completedMessages = [...newMessages, assistantMsg];
-      setMessages(completedMessages);
-      void persistSession(sessionId, sessionTitle, completedMessages);
+      setMessages([...newMessages, assistantMsg]);
 
-      if (result?.execution_run) {
+      if (result?.execution_run || result?.workspace_mutated) {
         useApp.getState().fetchData();
       }
     } catch (error: any) {
@@ -662,19 +717,31 @@ function SpecyPage() {
 
       const errorMsg: Message = {
         role: "assistant",
-        content: isExecution
-          ? `### Playwright execution could not complete\n\n${detail}`
-          : `I encountered an issue reaching the Specy agent service.\n\nDetails: ${detail}`,
+        content: `### Action Could Not Complete\n\n${detail}`,
         isError: true,
         rawInput: message,
       };
-      const failedMessages = [...newMessages, errorMsg];
-      setMessages(failedMessages);
-      void persistSession(sessionId, sessionTitle, failedMessages);
+      setMessages([...newMessages, errorMsg]);
     } finally {
       setLoading(false);
       setExecutionProgress(null);
     }
+  }
+
+  function handleAttachFile(file: File | undefined) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === "string" ? reader.result : "";
+      const snippet = text.slice(0, 2500);
+      setInput((prev) =>
+        `${prev ? `${prev}\n\n` : ""}[Attached artifact: ${file.name}]\n\`\`\`\n${snippet}\n\`\`\``,
+      );
+      setShowAttachModal(false);
+      toast.success(`Attached "${file.name}" into your prompt`);
+      setTimeout(() => textareaRef.current?.focus(), 80);
+    };
+    reader.readAsText(file);
   }
 
   function copyText(text: string, idx: number) {
@@ -684,188 +751,52 @@ function SpecyPage() {
     setTimeout(() => setCopiedIndex(null), 2000);
   }
 
+  function downloadMarkdown(filename: string, body: string) {
+    const blob = new Blob([body], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${filename}`);
+  }
+
+  function exportFullTranscript() {
+    if (messages.length === 0) return;
+    const header = `# Specy Autonomous QA Report\n**Project:** ${selectedProject?.name || "All Accessible Projects"}\n**Exported:** ${new Date().toLocaleString()}\n\n---\n\n`;
+    const body = messages
+      .map((m) => `### ${m.role === "user" ? "User" : "Specy AI Agent"}\n\n${m.content}`)
+      .join("\n\n---\n\n");
+    downloadMarkdown(`specy-qa-session-${Date.now()}.md`, `${header}${body}`);
+  }
+
   return (
     <div className="w-screen h-screen flex overflow-hidden bg-[#14120B] text-zinc-100 font-sans">
-      {/* 1. CLEAN SIDEBAR (Only History + Trash/Recycle in front + New Chat + User) */}
-      <aside className="w-[260px] flex-shrink-0 bg-[#14120B] border-r border-white/[0.08] flex flex-col justify-between p-3 z-20">
-        <div className="flex flex-col gap-3 min-h-0 flex-1">
-          {/* Brand header */}
-          <div className="flex items-center justify-between px-1 pt-1">
-            <div className="flex items-center gap-2.5">
-              <div className="w-7 h-7 rounded-lg bg-zinc-800 border border-white/10 flex items-center justify-center text-white">
-                <SpecyLogoGlyph className="w-3.5 h-3.5 text-white" />
-              </div>
-              <span className="font-semibold text-sm tracking-tight text-white">
-                Specy
-              </span>
-              <span className="text-[10px] text-zinc-400 font-medium px-1.5 py-0.5 rounded bg-white/5 border border-white/5">
-                QA Agent
-              </span>
-            </div>
-
-            <Link
-              to="/app"
-              title="Return to Workspace"
-              className="p-1 rounded-lg text-zinc-400 hover:text-white hover:bg-white/10 transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" />
-            </Link>
-          </div>
-
-          {/* New Chat Button */}
-          <Button
-            onClick={startNewChat}
-            variant="outline"
-            className="w-full justify-start gap-2 h-9 rounded-xl border-white/10 bg-white/5 hover:bg-white/10 text-xs font-medium text-white shadow-none transition-all"
-          >
-            <Plus className="w-4 h-4 text-zinc-300" />
-            <span>New chat</span>
-          </Button>
-
-          {/* Chat History List with Recycle/Trash icon in front */}
-          <div className="flex-1 overflow-y-auto mt-1 pr-1 space-y-1">
-            <div className="flex items-center justify-between px-2 py-1">
-              <span className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider">
-                Recent Chats
-              </span>
-              {isLoadingHistory && (
-                <LoaderCircle className="w-3 h-3 text-zinc-500 animate-spin" />
-              )}
-            </div>
-
-            {isPageLoading ? (
-              <div className="space-y-2 px-1 py-2" aria-label="Loading chat history">
-                {Array.from({ length: 5 }).map((_, index) => (
-                  <div key={`history-skeleton-${index}`} className="flex items-center gap-2 px-2 py-1.5">
-                    <Skeleton className="h-5 w-5 rounded-md bg-white/[0.06]" />
-                    <Skeleton className={`h-3 bg-white/[0.06] ${index % 2 ? "w-3/4" : "w-5/6"}`} />
-                  </div>
-                ))}
-              </div>
-            ) : chatHistories.length === 0 ? (
-              <div className="px-2 py-6 text-xs text-zinc-500 text-center">
-                No saved chats yet
-              </div>
-            ) : (
-              chatHistories.map((hist) => {
-                const isActive = activeHistoryId === hist.id;
-                return (
-                  <div
-                    key={hist.id}
-                    onClick={() => selectHistory(hist)}
-                    className={`group flex items-center gap-2 px-2 py-1.5 rounded-xl text-xs cursor-pointer transition-all ${
-                      isActive
-                        ? "bg-zinc-800 text-white font-medium border border-white/10 shadow-xs"
-                        : "text-zinc-400 hover:text-zinc-200 hover:bg-white/5"
-                    }`}
-                  >
-                    {/* Recycle / Trash Icon in front */}
-                    <button
-                      type="button"
-                      onClick={(e) => deleteHistory(hist.id, e)}
-                      title="Delete chat from history"
-                      className="p-1 text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 rounded-md transition-colors shrink-0"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-
-                    <span className="truncate flex-1" title={hist.title}>
-                      {hist.title}
-                    </span>
-                  </div>
-                );
-              })
-            )}
-          </div>
-        </div>
-
-        {/* Sidebar Footer */}
-        <div className="pt-2 border-t border-white/[0.08] flex flex-col gap-1.5">
-          {/* Back to Workspace button */}
-          <Link
-            to="/app"
-            className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl text-xs text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to Workspace</span>
-          </Link>
-
-          {/* User profile dropdown */}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className="flex items-center justify-between w-full p-2 rounded-xl hover:bg-white/5 transition-colors text-left"
-              >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-7 h-7 rounded-full bg-zinc-800 border border-white/10 flex items-center justify-center text-xs font-semibold text-white overflow-hidden">
-                    {user?.avatar ? (
-                      <img
-                        src={user.avatar}
-                        alt={user.name}
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      (user?.name?.[0] || user?.email?.[0] || "U").toUpperCase()
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-medium text-zinc-200 truncate">
-                      {user?.name || "QA Engineer"}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 truncate">
-                      {user?.email || "workspace@speclane.com"}
-                    </div>
-                  </div>
-                </div>
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              side="top"
-              className="w-52 bg-[#1A1810] border-white/10 text-zinc-200 rounded-xl shadow-2xl p-1"
-            >
-              <DropdownMenuItem
-                onClick={() => navigate({ to: "/app" })}
-                className="text-xs text-zinc-300 hover:text-white cursor-pointer rounded-lg"
-              >
-                Back to Workspace
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => navigate({ to: "/app/executed-tests" })}
-                className="text-xs text-zinc-300 hover:text-white cursor-pointer rounded-lg"
-              >
-                Executed Tests
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                onClick={() => navigate({ to: "/app/settings" })}
-                className="text-xs text-zinc-300 hover:text-white cursor-pointer rounded-lg"
-              >
-                Settings
-              </DropdownMenuItem>
-              <DropdownMenuSeparator className="bg-white/10" />
-              <DropdownMenuItem
-                onClick={() => navigate({ to: "/login" })}
-                className="text-xs text-rose-400 hover:text-rose-300 cursor-pointer rounded-lg"
-              >
-                <LogOut className="w-3.5 h-3.5 mr-2" /> Sign Out
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </aside>
-
-      {/* 2. MAIN CONVERSATION CANVAS */}
+      {/* FULL-BLEED AUTONOMOUS AGENT CANVAS (Recent Chats sidebar removed) */}
       <main className="flex-1 flex flex-col min-w-0 h-full relative overflow-hidden bg-[#14120B]">
-        {/* Streamlined Top Bar (Zero Overflow) */}
-        <header className="h-14 flex items-center justify-between px-5 border-b border-white/[0.06] bg-[#14120B]/90 backdrop-blur-md z-10">
-          {/* Left: Project Selector */}
-          <div className="flex items-center gap-2 min-w-0">
-            <Select
-              value={selectedProjectId}
-              onValueChange={setSelectedProjectId}
-            >
-              <SelectTrigger className="h-8 border-white/10 bg-[#1A1810] px-2.5 text-xs text-zinc-200 hover:text-white rounded-xl focus:ring-0 focus:ring-offset-0 gap-2 max-w-[200px]">
+        {/* Clean Studio Top Bar */}
+        <header className="h-14 flex items-center justify-between px-4 sm:px-6 border-b border-white/[0.06] bg-[#14120B]/95 backdrop-blur-md z-10 shrink-0">
+          {/* Left: Brand + Project Selector + Status */}
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex items-center gap-2 shrink-0">
+              <div className="w-8 h-8 rounded-xl bg-zinc-800/90 border border-white/10 flex items-center justify-center">
+                <GrayAgent size={20} color="#71717a" eyeColor="#ffffff" active={loading} />
+              </div>
+              <div className="flex items-center gap-1.5">
+                <span className="font-semibold text-sm tracking-tight text-white">Specy</span>
+                <span className="hidden md:inline-flex text-[10px] font-medium px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">
+                  Autonomous QA RAG
+                </span>
+              </div>
+            </div>
+
+            <div className="h-4 w-px bg-white/10 hidden sm:block" />
+
+            <Select value={selectedProjectId} onValueChange={setSelectedProjectId}>
+              <SelectTrigger className="h-8 border-white/10 bg-[#1A1810] px-2.5 text-xs text-zinc-200 hover:text-white rounded-xl focus:ring-0 focus:ring-offset-0 gap-2 max-w-[210px]">
                 <FolderKanban className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                 <SelectValue placeholder="Select Project" />
               </SelectTrigger>
@@ -879,15 +810,38 @@ function SpecyPage() {
               </SelectContent>
             </Select>
 
-            <span className="hidden sm:inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] text-zinc-400 bg-white/5 border border-white/5">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              {qaTools.playwrightRunner ? "Playwright runner on" : "Playwright runner off"}
+            <span className="hidden lg:inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] text-zinc-300 bg-white/[0.04] border border-white/[0.07]">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              {qaTools.playwrightRunner ? "Playwright & RAG Ready" : "Playwright Off"}
             </span>
           </div>
 
-          {/* Right: Prominent options */}
-          <div className="flex items-center gap-2">
-            {/* Sync RAG quick action */}
+          {/* Right: Session & Tool Controls */}
+          <div className="flex items-center gap-2 shrink-0">
+            {messages.length > 0 && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={exportFullTranscript}
+                  title="Export full session QA report (.md)"
+                  className="h-8 gap-1.5 rounded-xl border-white/10 bg-zinc-900/60 text-xs text-zinc-300 hover:text-white hover:bg-white/10 shadow-none px-2.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Export</span>
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={resetSession}
+                  className="h-8 gap-1.5 rounded-xl border-white/10 bg-zinc-900/60 text-xs text-zinc-300 hover:text-white hover:bg-white/10 shadow-none px-2.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Clear</span>
+                </Button>
+              </>
+            )}
+
             <Button
               variant="outline"
               size="sm"
@@ -896,19 +850,16 @@ function SpecyPage() {
               className="h-8 gap-1.5 rounded-xl border-white/10 bg-zinc-900/60 text-xs text-zinc-300 hover:text-white hover:bg-white/10 shadow-none px-2.5"
             >
               <RefreshCw
-                className={`w-3.5 h-3.5 text-zinc-400 ${
-                  isSyncing ? "animate-spin" : ""
-                }`}
+                className={`w-3.5 h-3.5 text-zinc-400 ${isSyncing ? "animate-spin" : ""}`}
               />
               <span className="hidden sm:inline">{isSyncing ? "Syncing..." : "Sync RAG"}</span>
             </Button>
 
-            {/* Toggle Tools drawer */}
             <Button
               variant="outline"
               size="sm"
               onClick={() => setToolsOpen(!toolsOpen)}
-              title="QA Tools & Knowledge Base"
+              title="QA Tools & Workspace Context"
               className={`h-8 w-8 p-0 rounded-xl border-white/10 bg-zinc-900/60 shadow-none transition-colors ${
                 toolsOpen
                   ? "bg-zinc-800 text-white border-zinc-600"
@@ -918,7 +869,6 @@ function SpecyPage() {
               <SlidersHorizontal className="w-3.5 h-3.5" />
             </Button>
 
-            {/* Back to Workspace button */}
             <Link
               to="/app"
               className="flex items-center gap-1.5 h-8 px-3 rounded-xl bg-white text-black hover:bg-zinc-200 text-xs font-semibold shadow-sm transition-colors"
@@ -929,80 +879,106 @@ function SpecyPage() {
           </div>
         </header>
 
-        {/* Scrollable Chat Area */}
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-          {isPageLoading ? (
-            <div className="min-h-full flex flex-col justify-center items-center max-w-2xl mx-auto py-8 space-y-5" aria-label="Loading Specy">
-              <Skeleton className="h-14 w-14 rounded-full bg-white/[0.07]" />
-              <div className="w-full max-w-md space-y-2 flex flex-col items-center">
-                <Skeleton className="h-6 w-64 max-w-full bg-white/[0.07]" />
-                <Skeleton className="h-3 w-80 max-w-full bg-white/[0.05]" />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full mt-1">
-                {Array.from({ length: 4 }).map((_, index) => (
-                  <div key={`prompt-skeleton-${index}`} className="rounded-xl border border-white/[0.08] bg-zinc-900/40 p-3.5 space-y-2">
-                    <Skeleton className="h-4 w-2/3 bg-white/[0.07]" />
-                    <Skeleton className="h-3 w-full bg-white/[0.05]" />
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : messages.length === 0 ? (
-            /* CLEAN MINIMAL WELCOME STATE */
-            <div className="min-h-full flex flex-col justify-center items-center max-w-2xl mx-auto py-8">
-              <div className="mb-4 flex items-center justify-center" aria-label="Specy agent">
-                <GrayAgent size={56} color="#71717a" eyeColor="#ffffff" active={inputFocused} />
+        {/* Scrollable Chat Stream / Welcome Studio */}
+        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-3 flex flex-col">
+          {messages.length === 0 ? (
+            <div className="w-full max-w-3xl mx-auto my-auto flex flex-col items-center py-2">
+              <div className="mb-2.5 flex items-center justify-center" aria-label="Specy autonomous QA agent">
+                <GrayAgent size={48} color="#71717a" eyeColor="#ffffff" active={inputFocused} />
               </div>
 
-              <h2 className="text-xl sm:text-2xl font-semibold text-white tracking-tight text-center">
-                How can Specy help you today?
-              </h2>
+              <h1 className="text-xl sm:text-2xl font-semibold text-white tracking-tight text-center">
+                Specy Autonomous QA Agent
+              </h1>
 
-              <p className="text-xs text-zinc-400 text-center max-w-md mt-1.5 leading-relaxed">
-                Production-grounded QA intelligence. Ask about requirements, test cases, defects, or run Playwright automation.
+              <p className="text-xs text-zinc-400 text-center max-w-xl mt-1 leading-relaxed">
+                Workspace-grounded RAG intelligence with real Playwright execution, live browser URL inspection, failure forensics, BDD generation, AI review, and defect logging.
               </p>
 
-              {/* 4 Clean Starter Cards */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 w-full mt-6">
-                {defaultStarterPrompts.map((item, idx) => {
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={idx}
-                      type="button"
-                      onClick={() => void sendMessage(item.prompt)}
-                      disabled={loading}
-                      className="group rounded-xl border border-white/[0.08] bg-zinc-900/40 hover:bg-zinc-800/60 hover:border-zinc-700 p-3.5 transition-all text-left cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2 mb-1">
-                        <Icon className="w-4 h-4 text-zinc-400 group-hover:text-white transition-colors" />
-                        <span className="text-xs font-semibold text-zinc-200 group-hover:text-white transition-colors">
-                          {item.title}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-zinc-500 leading-snug">
-                        {item.description}
-                      </p>
-                    </button>
-                  );
-                })}
+              {/* Live Workspace Context Pill Strip */}
+              <div className="flex flex-wrap items-center justify-center gap-1.5 mt-2.5">
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {projects.length} Project{projects.length === 1 ? "" : "s"}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {requirements.length} Requirement{requirements.length === 1 ? "" : "s"}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {testCases.length} Test Case{testCases.length === 1 ? "" : "s"}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {bddScenarios.length} BDD Scenario{bddScenarios.length === 1 ? "" : "s"}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {defects.length} Defect{defects.length === 1 ? "" : "s"}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-full text-[11px] bg-white/[0.04] border border-white/[0.08] text-zinc-300">
+                  {executionRuns.length} Run{executionRuns.length === 1 ? "" : "s"}
+                </span>
+              </div>
+
+              {/* 3 Primary Action Cards in Landing-Style Soft-Shadow Marquee Carousel */}
+              <div className="relative w-full max-w-2xl mt-5">
+                <div className="pointer-events-none absolute inset-y-0 left-0 w-16 bg-gradient-to-r from-[#14120B] via-[#14120B]/80 to-transparent z-10" />
+                <div className="pointer-events-none absolute inset-y-0 right-0 w-16 bg-gradient-to-l from-[#14120B] via-[#14120B]/80 to-transparent z-10" />
+                <div
+                  className="overflow-hidden py-1"
+                  style={{
+                    maskImage: "linear-gradient(to right, transparent, black 14%, black 86%, transparent)",
+                    WebkitMaskImage: "linear-gradient(to right, transparent, black 14%, black 86%, transparent)",
+                  }}
+                >
+                  <div
+                    className="flex w-max animate-marquee"
+                    style={{
+                      animationDuration: "22s",
+                      animationPlayState: carouselPaused ? "paused" : "running",
+                    }}
+                  >
+                    {[...primaryCarouselActions, ...primaryCarouselActions].map((item, idx) => {
+                      const Icon = item.icon;
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          disabled={loading}
+                          onMouseEnter={() => setCarouselPaused(true)}
+                          onMouseLeave={() => setCarouselPaused(false)}
+                          onClick={() => handleStarterAction(item)}
+                          className="w-[240px] shrink-0 mr-3 group rounded-xl border border-white/[0.08] bg-zinc-900/50 hover:bg-zinc-800/80 hover:border-zinc-500 hover:-translate-y-0.5 p-3 transition-all text-left cursor-pointer shadow-lg shadow-black/25"
+                        >
+                          <div className="flex items-center gap-2 mb-1">
+                            <Icon className="w-3.5 h-3.5 text-zinc-400 group-hover:text-white transition-colors shrink-0" />
+                            <span className="text-xs font-semibold text-zinc-200 group-hover:text-white transition-colors truncate">
+                              {item.title}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-zinc-400 leading-snug line-clamp-2">
+                            {item.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
           ) : (
-            /* SEAMLESS CHAT STREAM */
-            <div className="max-w-3xl mx-auto space-y-6 pb-6">
+            /* Chat Conversation Stream */
+            <div className="w-full max-w-3xl mx-auto space-y-6 pb-6 pt-2">
               {messages.map((msg, idx) => {
                 const isUser = msg.role === "user";
+                const resolvedScreenshot = resolveAssetUrl(
+                  msg.screenshot_url || msg.live_inspection?.screenshot_url,
+                );
                 return (
                   <div
                     key={idx}
-                    className={`flex gap-3.5 ${
-                      isUser ? "justify-end" : "justify-start"
-                    }`}
+                    className={`flex gap-3.5 ${isUser ? "justify-end" : "justify-start"}`}
                   >
                     {!isUser && (
-                      <div className="w-7 h-7 rounded-lg bg-zinc-800 border border-white/10 flex items-center justify-center shrink-0 mt-0.5 text-white">
-                        <SpecyLogoGlyph className="w-3.5 h-3.5 text-white" />
+                      <div className="w-7 h-7 rounded-lg bg-zinc-800 border border-white/10 flex items-center justify-center shrink-0 mt-0.5">
+                        <GrayAgent size={18} color="#71717a" eyeColor="#ffffff" />
                       </div>
                     )}
 
@@ -1012,50 +988,115 @@ function SpecyPage() {
                           ? "bg-zinc-800/80 border border-white/[0.08] text-zinc-100 rounded-2xl px-4 py-2.5 max-w-[85%]"
                           : msg.isError
                           ? "bg-rose-950/20 text-rose-200 border border-rose-500/20 rounded-2xl p-4 max-w-full w-full"
-                          : "text-zinc-200 max-w-full flex-1"
+                          : "text-zinc-200 max-w-full flex-1 min-w-0"
                       }`}
                     >
                       {isUser ? (
                         <p className="whitespace-pre-wrap">{msg.content}</p>
                       ) : (
                         <div className="space-y-3">
-                          {/* Markdown Response */}
-                          <div className="select-text prose prose-invert prose-zinc max-w-none text-sm leading-relaxed">
+                          <div className="select-text text-sm leading-relaxed">
                             <MarkdownContent content={msg.content} />
                           </div>
 
-                          {/* Execution run card if triggered */}
+                          {/* Live URL Inspection Screenshot + Telemetry Card */}
+                          {(resolvedScreenshot || msg.live_inspection) && (
+                            <div className="rounded-xl border border-white/10 bg-zinc-900/60 overflow-hidden">
+                              {msg.live_inspection && (
+                                <div className="flex flex-wrap items-center gap-2 px-3.5 py-2 border-b border-white/[0.08] text-[11px] text-zinc-300 bg-white/[0.02]">
+                                  <span className="font-semibold text-white">Live Chromium Snapshot</span>
+                                  <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 font-mono">
+                                    HTTP {msg.live_inspection.status ?? "—"}
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10 font-mono">
+                                    {msg.live_inspection.loadTimeMs}ms
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded border font-mono ${
+                                      msg.live_inspection.consoleErrorsCount > 0
+                                        ? "bg-rose-500/15 text-rose-300 border-rose-500/30"
+                                        : "bg-emerald-500/15 text-emerald-300 border-emerald-500/30"
+                                    }`}
+                                  >
+                                    {msg.live_inspection.consoleErrorsCount} console err
+                                  </span>
+                                  <span className="px-2 py-0.5 rounded bg-white/5 border border-white/10">
+                                    {msg.live_inspection.inputsCount} inputs · {msg.live_inspection.buttonsCount} buttons
+                                  </span>
+                                </div>
+                              )}
+                              {resolvedScreenshot && (
+                                <div className="relative group">
+                                  <img
+                                    src={resolvedScreenshot}
+                                    alt="Live Playwright browser capture"
+                                    onClick={() => setLightboxImageUrl(resolvedScreenshot)}
+                                    className="w-full max-h-72 object-cover object-top cursor-zoom-in"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setLightboxImageUrl(resolvedScreenshot)}
+                                    className="absolute bottom-2.5 right-2.5 px-2.5 py-1 rounded-lg bg-black/75 border border-white/15 text-[11px] text-white flex items-center gap-1 opacity-90 hover:opacity-100"
+                                  >
+                                    <Maximize2 className="w-3 h-3" /> Enlarge
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Execution Run Summary Card */}
                           {msg.execution_run && (
                             <div className="rounded-xl border border-white/10 bg-zinc-900/60 p-3 text-xs">
-                              <div className="flex items-center justify-between">
-                                  <span className={`font-semibold ${((msg.execution_run.failed_count ?? 0) > 0) ? "text-rose-300" : "text-emerald-300"}`}>
-                                  Playwright Run {((msg.execution_run.failed_count ?? 0) > 0) ? "Finished with failures" : "Passed"}
+                              <div className="flex items-center justify-between gap-2">
+                                <span
+                                  className={`font-semibold ${
+                                    (msg.execution_run.failed_count ?? msg.execution_run.failed ?? 0) > 0
+                                      ? "text-rose-300"
+                                      : "text-emerald-300"
+                                  }`}
+                                >
+                                  Playwright Run{" "}
+                                  {(msg.execution_run.failed_count ?? msg.execution_run.failed ?? 0) > 0
+                                    ? "Finished with Failures"
+                                    : "Passed"}
                                 </span>
                                 <Link
                                   to="/app/executed-tests"
-                                  className="text-xs text-zinc-400 hover:text-white underline"
+                                  className="text-xs text-zinc-300 hover:text-white underline"
                                 >
                                   View Executed Tests
                                 </Link>
                               </div>
-                              <div className="mt-1.5 flex items-center gap-4 text-[11px]">
-                                <span className="text-emerald-400">Passed: {msg.execution_run.passed_count ?? 0}</span>
-                                <span className={(msg.execution_run.failed_count ?? 0) > 0 ? "text-rose-400" : "text-zinc-500"}>Failed: {msg.execution_run.failed_count ?? 0}</span>
-                                <span>Status: {msg.execution_run.status ?? "Completed"}</span>
+                              <div className="mt-1.5 flex flex-wrap items-center gap-4 text-[11px]">
+                                <span className="text-emerald-400">
+                                  Passed: {msg.execution_run.passed_count ?? msg.execution_run.passed ?? 0}
+                                </span>
+                                <span
+                                  className={
+                                    (msg.execution_run.failed_count ?? msg.execution_run.failed ?? 0) > 0
+                                      ? "text-rose-400"
+                                      : "text-zinc-500"
+                                  }
+                                >
+                                  Failed: {msg.execution_run.failed_count ?? msg.execution_run.failed ?? 0}
+                                </span>
+                                <span>Blocked: {msg.execution_run.blocked ?? 0}</span>
+                                <span>Duration: {msg.execution_run.duration ?? "—"}</span>
                               </div>
                             </div>
                           )}
 
-                          {/* Grounded Evidence Sources Accordion */}
+                          {/* Grounded RAG Sources Accordion */}
                           {msg.sources && msg.sources.length > 0 && (
-                            <div className="pt-2">
+                            <div className="pt-1">
                               <button
                                 type="button"
                                 onClick={() => toggleSources(idx)}
                                 className="flex items-center gap-1.5 text-xs text-zinc-400 hover:text-zinc-200 transition-colors"
                               >
                                 <span className="font-medium">
-                                  {msg.sources.length} Grounded References
+                                  {msg.sources.length} Grounded Workspace Reference{msg.sources.length === 1 ? "" : "s"}
                                 </span>
                                 {expandedSources[idx] ? (
                                   <ChevronUp className="w-3.5 h-3.5" />
@@ -1066,7 +1107,7 @@ function SpecyPage() {
 
                               {expandedSources[idx] && (
                                 <div className="mt-2 space-y-1.5">
-                                  {msg.sources.slice(0, expandedSources[idx] ? undefined : 3).map((src, sIdx) => {
+                                  {msg.sources.map((src, sIdx) => {
                                     const cfg = getSourceConfig(src.source_type);
                                     const Icon = cfg.icon;
                                     return (
@@ -1082,7 +1123,7 @@ function SpecyPage() {
                                               {cfg.label}: {src.title}
                                             </span>
                                           </div>
-                                          <span className="text-[10px] text-zinc-500 font-mono">
+                                          <span className="text-[10px] text-zinc-500 font-mono shrink-0">
                                             {Math.round(src.similarity * 100)}%
                                           </span>
                                         </div>
@@ -1094,33 +1135,56 @@ function SpecyPage() {
                                       </Link>
                                     );
                                   })}
-                                  {msg.sources.length > 3 && (
-                                    <button type="button" onClick={() => toggleSources(idx)} className="text-[11px] text-emerald-400 hover:text-emerald-300">
-                                      {expandedSources[idx] ? "Show fewer references" : `Show ${msg.sources.length - 3} more references`}
-                                    </button>
-                                  )}
                                 </div>
                               )}
                             </div>
                           )}
 
-                          {/* Actions: Copy */}
+                          {/* Suggested Next Autonomous Action Chips */}
+                          {msg.suggested_actions && msg.suggested_actions.length > 0 && !msg.isError && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              {msg.suggested_actions.map((act, aIdx) => (
+                                <button
+                                  key={aIdx}
+                                  type="button"
+                                  disabled={loading}
+                                  onClick={() => void sendMessage(act.prompt)}
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-white/10 bg-white/[0.04] hover:bg-white/10 hover:border-zinc-500 text-[11px] font-medium text-zinc-200 transition-colors cursor-pointer disabled:opacity-40"
+                                >
+                                  <Sparkles className="w-3 h-3 text-purple-300 shrink-0" />
+                                  <span>{act.label}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Footer Actions */}
                           <div className="flex items-center justify-between text-xs text-zinc-500 pt-1">
                             <span className="text-[11px]">
-                              {msg.model_used ? `Model: ${msg.model_used}` : "Specy QA"}
+                              {msg.model_used ? `Engine: ${msg.model_used}` : "Specy Autonomous QA"}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => copyText(msg.content, idx)}
-                              className="flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors"
-                            >
-                              {copiedIndex === idx ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                              ) : (
-                                <Copy className="w-3.5 h-3.5" />
-                              )}
-                              <span>{copiedIndex === idx ? "Copied" : "Copy"}</span>
-                            </button>
+                            <div className="flex items-center gap-3">
+                              <button
+                                type="button"
+                                onClick={() => downloadMarkdown(`specy-qa-report-${idx + 1}.md`, msg.content)}
+                                className="flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                                <span>.md</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => copyText(msg.content, idx)}
+                                className="flex items-center gap-1 text-zinc-400 hover:text-zinc-200 transition-colors"
+                              >
+                                {copiedIndex === idx ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                                <span>{copiedIndex === idx ? "Copied" : "Copy"}</span>
+                              </button>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -1129,25 +1193,21 @@ function SpecyPage() {
                 );
               })}
 
-              {/* Streaming Playwright Progress */}
-              {loading && executionProgress && (
-                <div className="flex items-start gap-3 rounded-xl border border-emerald-500/15 bg-zinc-900/70 p-3.5 text-xs text-zinc-300 animate-in fade-in max-w-xl shadow-lg shadow-black/10">
+              {/* Real-time Streaming Progress Indicator */}
+              {loading && (
+                <div className="flex items-start gap-3 rounded-xl border border-emerald-500/20 bg-zinc-900/70 p-3.5 text-xs text-zinc-300 max-w-xl shadow-lg shadow-black/20">
                   <div className="relative mt-0.5 shrink-0">
                     <LoaderCircle className="w-4 h-4 animate-spin text-emerald-400" />
                     <span className="absolute inset-0 rounded-full bg-emerald-400/20 animate-ping" />
                   </div>
                   <div className="space-y-0.5">
-                    <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">Specy is working</div>
-                    <p className="text-xs leading-relaxed text-zinc-300">{executionProgress}</p>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400">
+                      Specy Autonomous Agent
+                    </div>
+                    <p className="text-xs leading-relaxed text-zinc-300">
+                      {executionProgress || "Reasoning with live workspace context…"}
+                    </p>
                   </div>
-                </div>
-              )}
-
-              {/* Thinking loader */}
-              {loading && !executionProgress && (
-                <div className="flex items-center gap-2.5 text-xs text-zinc-500 pl-10 py-1">
-                  <LoaderCircle className="w-3.5 h-3.5 animate-spin text-zinc-400" />
-                  <span>Specy is preparing your response…</span>
                 </div>
               )}
 
@@ -1156,15 +1216,15 @@ function SpecyPage() {
           )}
         </div>
 
-        {/* 3. SEAMLESS CHAT INPUT (Centered & Clean) */}
-        <div className="p-4 bg-gradient-to-t from-[#14120B] via-[#14120B] to-transparent z-10">
+        {/* Bottom Composer */}
+        <div className="px-4 pt-2 pb-3 bg-gradient-to-t from-[#14120B] via-[#14120B] to-transparent z-10 shrink-0">
           <div className="max-w-3xl mx-auto">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
                 void sendMessage();
               }}
-              className="rounded-2xl border border-white/10 bg-[#1A1810] focus-within:border-zinc-500/50 shadow-xl transition-all p-2.5"
+              className="rounded-2xl border border-white/10 bg-[#1A1810] focus-within:border-zinc-500/60 shadow-xl transition-all p-2"
             >
               <textarea
                 ref={textareaRef}
@@ -1178,34 +1238,34 @@ function SpecyPage() {
                     void sendMessage();
                   }
                 }}
-                placeholder="Message Specy... (Shift + Enter for new line)"
-                rows={2}
+                placeholder="Ask Specy anything, inspect a URL, create a test plan, generate BDD/tests, log a defect, or run Playwright…"
+                rows={1}
                 disabled={loading}
-                className="w-full resize-none bg-transparent px-2.5 py-1 text-sm text-zinc-100 placeholder:text-zinc-500 outline-none leading-relaxed"
+                className="w-full min-h-[38px] max-h-36 resize-none bg-transparent px-2.5 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-500 outline-none leading-relaxed"
               />
 
               <div className="flex items-center justify-between pt-1 px-1">
-                {/* Left tools icons */}
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     onClick={() => setShowAttachModal(true)}
-                    title="Attach test artifact or context"
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+                    title="Attach spec, log, or feature file"
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors flex items-center gap-1 text-xs"
                   >
                     <Paperclip className="w-4 h-4" />
+                    <span className="hidden sm:inline text-[11px]">Attach</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowUrlModal(true)}
-                    title="Target URL Inspector"
-                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+                    title="Inspect live website URL with Playwright + Gemini Vision"
+                    className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/5 transition-colors flex items-center gap-1 text-xs"
                   >
                     <Globe className="w-4 h-4" />
+                    <span className="hidden sm:inline text-[11px]">Inspect URL</span>
                   </button>
                 </div>
 
-                {/* Right: Circular Send Button */}
                 <button
                   type="submit"
                   disabled={loading || !input.trim()}
@@ -1224,7 +1284,7 @@ function SpecyPage() {
         </div>
       </main>
 
-      {/* 4. CLEAN RIGHT TOOLS & KNOWLEDGE DRAWER (Hidden by default) */}
+      {/* Right Slide-Over: QA Tools & RAG Context Drawer */}
       {toolsOpen && (
         <aside className="w-[300px] flex-shrink-0 bg-[#14120B] border-l border-white/[0.08] flex flex-col p-4 z-20 animate-in slide-in-from-right duration-200">
           <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
@@ -1241,13 +1301,44 @@ function SpecyPage() {
           </div>
 
           <div className="flex-1 overflow-y-auto mt-4 space-y-5 pr-1">
+            {/* Autonomous Quick Actions (moved from center hero) */}
+            <div>
+              <div className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">
+                Autonomous Actions
+              </div>
+              <div className="space-y-2">
+                {sidebarQuickActions.map((item, idx) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleStarterAction(item)}
+                      className="w-full group rounded-xl border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] hover:border-zinc-600 p-2.5 transition-all text-left cursor-pointer disabled:opacity-40"
+                    >
+                      <div className="flex items-center gap-2 mb-1">
+                        <Icon className="w-3.5 h-3.5 text-zinc-400 group-hover:text-white transition-colors shrink-0" />
+                        <span className="text-xs font-semibold text-zinc-200 group-hover:text-white transition-colors truncate">
+                          {item.title}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-400 leading-snug">
+                        {item.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {/* Sync Knowledge Base Action */}
             <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.06]">
               <div className="text-xs font-semibold text-zinc-200">
-                Vector Knowledge Base
+                pgvector Knowledge Base
               </div>
               <p className="text-[11px] text-zinc-400 mt-0.5 leading-snug">
-                Syncs requirements, tests, defects & runs for RAG reasoning.
+                Indexes requirements, test cases, plans, defects & runs into Supabase vectors.
               </p>
               <Button
                 variant="outline"
@@ -1265,10 +1356,10 @@ function SpecyPage() {
               </Button>
             </div>
 
-            {/* QA Entities Count */}
+            {/* Live Workspace Entities */}
             <div>
               <div className="text-[10px] font-semibold text-zinc-500 uppercase tracking-wider mb-2">
-                Workspace Entities
+                Live Workspace Context
               </div>
               <div className="space-y-1.5 text-xs text-zinc-300">
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white/[0.02] border border-white/[0.04]">
@@ -1278,6 +1369,10 @@ function SpecyPage() {
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white/[0.02] border border-white/[0.04]">
                   <span>Test Cases</span>
                   <span className="font-mono text-zinc-400">{testCases.length}</span>
+                </div>
+                <div className="flex items-center justify-between p-2 rounded-lg bg-white/[0.02] border border-white/[0.04]">
+                  <span>BDD Scenarios</span>
+                  <span className="font-mono text-zinc-400">{bddScenarios.length}</span>
                 </div>
                 <div className="flex items-center justify-between p-2 rounded-lg bg-white/[0.02] border border-white/[0.04]">
                   <span>Test Plans</span>
@@ -1303,7 +1398,7 @@ function SpecyPage() {
                 <div className="flex items-center justify-between p-2 rounded-lg hover:bg-white/[0.02]">
                   <div>
                     <div className="font-medium text-zinc-200">Playwright Runner</div>
-                    <div className="text-[10px] text-zinc-500">Live browser execution</div>
+                    <div className="text-[10px] text-zinc-500">Live browser & URL audit</div>
                   </div>
                   <Switch
                     checked={qaTools.playwrightRunner}
@@ -1316,7 +1411,7 @@ function SpecyPage() {
                 <div className="flex items-center justify-between p-2 rounded-lg hover:bg-white/[0.02]">
                   <div>
                     <div className="font-medium text-zinc-200">Defect Investigator</div>
-                    <div className="text-[10px] text-zinc-500">Evidence-based failure investigation</div>
+                    <div className="text-[10px] text-zinc-500">Multimodal forensic triage</div>
                   </div>
                   <Switch
                     checked={qaTools.defectInvestigator}
@@ -1329,7 +1424,7 @@ function SpecyPage() {
                 <div className="flex items-center justify-between p-2 rounded-lg hover:bg-white/[0.02]">
                   <div>
                     <div className="font-medium text-zinc-200">RAG Grounding</div>
-                    <div className="text-[10px] text-zinc-500">Workspace evidence index</div>
+                    <div className="text-[10px] text-zinc-500">Hybrid pgvector + workspace</div>
                   </div>
                   <Switch
                     checked={qaTools.ragGrounding}
@@ -1340,11 +1435,22 @@ function SpecyPage() {
                 </div>
               </div>
             </div>
+
+            <div className="pt-2 border-t border-white/[0.08]">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => navigate({ to: "/app" })}
+                className="w-full h-8 text-xs rounded-lg border-white/10 bg-white/5 hover:bg-white/10 text-zinc-200"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 mr-1.5" /> Return to Workspace
+              </Button>
+            </div>
           </div>
         </aside>
       )}
 
-      {/* Attach Context Modal */}
+      {/* Attach File Modal */}
       <Dialog open={showAttachModal} onOpenChange={setShowAttachModal}>
         <DialogContent className="bg-[#1A1810] border-white/10 text-zinc-200 rounded-2xl max-w-md">
           <DialogHeader>
@@ -1352,62 +1458,99 @@ function SpecyPage() {
               Attach QA Artifact or Context
             </DialogTitle>
             <DialogDescription className="text-xs text-zinc-400">
-              Provide test specifications, logs, or error traces for Specy to analyze.
+              Load test specs, logs, `.feature` files, or JSON payloads into your Specy prompt.
             </DialogDescription>
           </DialogHeader>
-          <div className="py-6 border-2 border-dashed border-white/10 rounded-xl text-center hover:border-zinc-500 transition-colors cursor-pointer">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".txt,.md,.json,.csv,.ts,.js,.tsx,.jsx,.feature,.log,.yaml,.yml"
+            className="hidden"
+            onChange={(e) => handleAttachFile(e.target.files?.[0])}
+          />
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="w-full py-7 border-2 border-dashed border-white/10 rounded-xl text-center hover:border-zinc-500 transition-colors cursor-pointer"
+          >
             <UploadCloud className="w-7 h-7 text-zinc-400 mx-auto" />
             <div className="text-xs font-medium text-zinc-200 mt-2">
-              Click to select or drag and drop files
+              Click to select a file from your computer
             </div>
             <p className="text-[10px] text-zinc-500 mt-0.5">
-              Supports .pdf, .ts, .js, .json, .csv, screenshots
+              Supports .feature, .txt, .md, .ts, .js, .json, .csv, .log
             </p>
-          </div>
-          <Button
-            onClick={() => {
-              setShowAttachModal(false);
-              toast.success("Artifact attached to context.");
-            }}
-            className="w-full bg-white text-black hover:bg-zinc-200 font-medium rounded-xl"
-          >
-            Done
-          </Button>
+          </button>
         </DialogContent>
       </Dialog>
 
-      {/* Target URL Modal */}
+      {/* Live Target URL Inspector Modal */}
       <Dialog open={showUrlModal} onOpenChange={setShowUrlModal}>
         <DialogContent className="bg-[#1A1810] border-white/10 text-zinc-200 rounded-2xl max-w-md">
           <DialogHeader>
             <DialogTitle className="text-base font-semibold">
-              Inspect Web Route / Endpoint
+              Live Browser & URL QA Inspector
             </DialogTitle>
             <DialogDescription className="text-xs text-zinc-400">
-              Provide a staging URL or endpoint for Specy to evaluate.
+              Specy will launch headless Playwright Chromium to visit the URL, inspect interactive forms, console/network errors, and capture a screenshot for Gemini Vision analysis.
             </DialogDescription>
           </DialogHeader>
-          <div className="py-2">
+          <div className="space-y-3 py-1">
             <input
               type="url"
               value={urlInput}
               onChange={(e) => setUrlInput(e.target.value)}
-              placeholder="https://staging.speclane.com/checkout or /api/orders"
+              placeholder="http://localhost:8081 or https://your-app.com"
               className="w-full px-3 py-2 text-xs rounded-xl bg-white/5 border border-white/10 text-white outline-none focus:border-zinc-500"
             />
+            {projectEnvironments.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[10px] uppercase tracking-wider text-zinc-500 font-semibold">
+                  Configured Environments
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {projectEnvironments.slice(0, 4).map((env) => (
+                    <button
+                      key={env.id}
+                      type="button"
+                      onClick={() => setUrlInput(env.url)}
+                      className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-zinc-300 truncate max-w-full"
+                    >
+                      {env.name}: {env.url}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
           <Button
+            disabled={!urlInput.trim()}
             onClick={() => {
-              if (urlInput.trim()) {
-                setInput((prev) => `${prev} Please inspect route: ${urlInput.trim()}`);
-                setUrlInput("");
-              }
+              const target = urlInput.trim();
+              if (!target) return;
               setShowUrlModal(false);
+              setUrlInput("");
+              void sendMessage(
+                `Inspect ${target} for UI issues, interactive forms/buttons, console or network errors, and recommend Playwright test cases.`,
+              );
             }}
             className="w-full bg-white text-black hover:bg-zinc-200 font-medium rounded-xl"
           >
-            Add to Message
+            Launch Live Playwright Inspection
           </Button>
+        </DialogContent>
+      </Dialog>
+
+      {/* Lightbox Modal for Live Inspection Screenshots */}
+      <Dialog open={Boolean(lightboxImageUrl)} onOpenChange={() => setLightboxImageUrl(null)}>
+        <DialogContent className="bg-[#14120B] border-white/10 text-white max-w-4xl p-2 rounded-2xl">
+          {lightboxImageUrl && (
+            <img
+              src={lightboxImageUrl}
+              alt="Full resolution browser inspection screenshot"
+              className="w-full h-auto max-h-[82vh] object-contain rounded-xl"
+            />
+          )}
         </DialogContent>
       </Dialog>
     </div>

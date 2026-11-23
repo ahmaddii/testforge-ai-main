@@ -8,6 +8,7 @@ export type ReqStatus = "Draft" | "Approved" | "Implemented";
 export type ProjectStatus = "Idle" | "Active" | "Analyzing" | "Completed" | "Failed";
 export type TestType = "positive" | "negative" | "edge";
 export type TestStatus = "Pending" | "Passed" | "Failed";
+export type ApprovalStatus = "Draft" | "Approved" | "Rejected";
 
 export interface User {
   id: string;
@@ -58,7 +59,24 @@ export interface TestCase {
   type: TestType;
   priority: Priority;
   status: TestStatus;
+  approval_status?: ApprovalStatus;
   report_id?: string;
+  created_at: string;
+}
+
+export interface BDDScenarioItem {
+  id: string;
+  project_id?: string | null;
+  user_id?: string;
+  feature: string;
+  title: string;
+  gherkin: string;
+  given?: string;
+  when?: string;
+  then?: string;
+  priority: Priority;
+  status: TestStatus;
+  approval_status: ApprovalStatus;
   created_at: string;
 }
 
@@ -83,6 +101,10 @@ export interface Defect {
   description: string;
   severity: "Critical" | "Major" | "Minor";
   status: "Open" | "In Progress" | "Fixed" | "Closed";
+  assignee?: string | null;
+  resolution_notes?: string;
+  resolved_at?: string | null;
+  evidence_urls?: string[];
   created_at: string;
 }
 
@@ -95,6 +117,9 @@ export interface ActivityLogItem {
   details?: string;
   ip_address?: string;
   created_at: string;
+  actor_name?: string;
+  actor_email?: string;
+  actor_avatar?: string;
 }
 
 export interface NotificationItem {
@@ -155,6 +180,8 @@ export interface TestPlanItem {
   passed: number;
   failed: number;
   untested: number;
+  test_case_ids?: string[];
+  release_id?: string | null;
   created_at?: string;
 }
 
@@ -257,6 +284,7 @@ interface AppState {
   projects: Project[];
   requirements: Requirement[];
   testCases: TestCase[];
+  bddScenarios: BDDScenarioItem[];
   reports: Report[];
   defects: Defect[];
   activities: ActivityLogItem[];
@@ -301,7 +329,8 @@ interface AppState {
   deleteRelease: (id: string) => Promise<void>;
   addEnvironment: (env: { name: string; type: any; url: string; project_id?: string }) => Promise<void>;
   deleteEnvironment: (id: string) => Promise<void>;
-  addTestPlan: (tp: { name: string; sprint: string; start_date: string; end_date: string; project_id?: string }) => Promise<void>;
+  addTestPlan: (tp: { name: string; sprint: string; start_date: string; end_date: string; project_id?: string; status?: TestPlanItem['status']; release_id?: string; test_case_ids?: string[] }) => Promise<void>;
+  updateTestPlan: (planId: string, updates: Partial<TestPlanItem>) => Promise<void>;
   deleteTestPlan: (id: string) => Promise<void>;
   triggerEnvironmentCheck: (id: string) => Promise<void>;
   markNotificationRead: (id: string) => Promise<void>;
@@ -313,6 +342,19 @@ interface AppState {
   applyHealingFix: (jobId: string) => Promise<void>;
   rejectHealingFix: (jobId: string) => Promise<void>;
   triggerHealingScan: (project_id?: string) => Promise<void>;
+  approveTestCase: (id: string) => Promise<void>;
+  rejectTestCase: (id: string) => Promise<void>;
+
+  // BDD Scenarios
+  setBddScenarios: (items: BDDScenarioItem[]) => void;
+  addBDDScenario: (sc: Partial<BDDScenarioItem> & { feature: string; title: string; gherkin: string }) => Promise<BDDScenarioItem | null>;
+  updateBDDScenario: (id: string, updates: Partial<BDDScenarioItem>) => Promise<void>;
+  deleteBDDScenario: (id: string) => Promise<void>;
+
+  // Test Plan enhancements
+  planTestCaseIds: Record<string, string[]>;
+  setPlanTestCaseIds: (planId: string, ids: string[]) => Promise<void>;
+  updateTestPlanStatus: (planId: string, status: string) => Promise<void>;
 }
 
 export const useApp = create<AppState>()(
@@ -323,6 +365,7 @@ export const useApp = create<AppState>()(
       projects: [],
       requirements: [],
       testCases: [],
+      bddScenarios: [],
       reports: [],
       defects: [],
       activities: [],
@@ -507,16 +550,22 @@ export const useApp = create<AppState>()(
       addTestPlan: async (tp) => {
         const curUser = get().user;
         const actorName = curUser?.name || curUser?.email?.split('@')[0] || 'Team Member';
+        const initialIds = tp.test_case_ids || [];
         const res = await api.post('/test-plans', {
           ...tp,
-          status: 'In Progress',
-          total_cases: 24,
+          status: tp.status || 'Planned',
+          release_id: tp.release_id || null,
+          test_case_ids: initialIds,
+          total_cases: initialIds.length,
           passed: 0,
           failed: 0,
-          untested: 24
+          untested: initialIds.length
         }).catch(() => null);
         if (res) {
-          set((state) => ({ testPlans: [res, ...state.testPlans] }));
+          set((state) => ({
+            testPlans: [res, ...state.testPlans],
+            planTestCaseIds: { ...state.planTestCaseIds, [res.id]: res.test_case_ids || initialIds },
+          }));
           await api.post('/activity', {
             action: `${actorName} created test plan milestone: ${tp.name}`,
             category: 'Test Plan',
@@ -533,6 +582,14 @@ export const useApp = create<AppState>()(
           }).catch(() => { });
           get().fetchData();
         }
+      },
+      updateTestPlan: async (planId, updates) => {
+        set((state) => ({
+          testPlans: state.testPlans.map((p) =>
+            p.id === planId ? { ...p, ...updates } : p
+          )
+        }));
+        await api.patch(`/test-plans/${planId}`, updates).catch(() => { });
       },
       deleteTestPlan: async (id) => {
         set((state) => ({
@@ -663,6 +720,80 @@ export const useApp = create<AppState>()(
         }
       },
 
+      approveTestCase: async (id) => {
+        set((state) => ({
+          testCases: state.testCases.map((t) =>
+            t.id === id ? { ...t, approval_status: "Approved" as ApprovalStatus } : t
+          )
+        }));
+        await api.patch(`/test-cases/${id}`, { approval_status: "Approved" }).catch(() => { });
+        await get().fetchData();
+      },
+
+      rejectTestCase: async (id) => {
+        set((state) => ({
+          testCases: state.testCases.map((t) =>
+            t.id === id ? { ...t, approval_status: "Rejected" as ApprovalStatus } : t
+          )
+        }));
+        await api.patch(`/test-cases/${id}`, { approval_status: "Rejected" }).catch(() => { });
+        await get().fetchData();
+      },
+
+      setBddScenarios: (bddScenarios) => set({ bddScenarios }),
+      addBDDScenario: async (sc) => {
+        const targetPid = sc.project_id || get().projects[0]?.id || null;
+        try {
+          const saved = await api.post('/bdd-scenarios', {
+            ...sc,
+            project_id: targetPid,
+            priority: sc.priority || 'High',
+            status: sc.status || 'Pending',
+            approval_status: sc.approval_status || 'Draft',
+          });
+          if (saved) {
+            set((state) => ({ bddScenarios: [saved, ...state.bddScenarios] }));
+            return saved;
+          }
+          return null;
+        } catch (err) {
+          console.error('Failed to save BDD scenario:', err);
+          return null;
+        }
+      },
+      updateBDDScenario: async (id, updates) => {
+        set((state) => ({
+          bddScenarios: state.bddScenarios.map((s) => (s.id === id ? { ...s, ...updates } : s)),
+        }));
+        await api.patch(`/bdd-scenarios/${id}`, updates).catch(() => { });
+      },
+      deleteBDDScenario: async (id) => {
+        set((state) => ({
+          bddScenarios: state.bddScenarios.filter((s) => s.id !== id),
+        }));
+        await api.delete(`/bdd-scenarios/${id}`).catch(() => { });
+      },
+
+      // Test Plan enhancements
+      planTestCaseIds: {},
+      setPlanTestCaseIds: async (planId, ids) => {
+        set((state) => ({
+          planTestCaseIds: { ...state.planTestCaseIds, [planId]: ids },
+          testPlans: state.testPlans.map((p) =>
+            p.id === planId ? { ...p, test_case_ids: ids, total_cases: ids.length } : p
+          )
+        }));
+        await api.patch(`/test-plans/${planId}`, { test_case_ids: ids, total_cases: ids.length }).catch(() => { });
+      },
+      updateTestPlanStatus: async (planId, status) => {
+        set((state) => ({
+          testPlans: state.testPlans.map((p) =>
+            p.id === planId ? { ...p, status: status as TestPlanItem['status'] } : p
+          )
+        }));
+        await api.patch(`/test-plans/${planId}`, { status }).catch(() => { });
+      },
+
       fetchData: async () => {
         const { user, projects } = get();
         if (!user) return;
@@ -672,11 +803,11 @@ export const useApp = create<AppState>()(
           set({ loading: true });
         }
         try {
-          const [projects, requirements, reports, defects, activities, notifications, releases, environments, testPlans, executionRuns, selfHealingJobs, profile, teamMembers] = await Promise.all([
-            api.get('/projects'),
-            api.get('/requirements'),
-            api.get('/reports'),
-            api.get('/defects'),
+          const [projects, requirements, reports, defects, activities, notifications, releases, environments, testPlans, executionRuns, selfHealingJobs, profile, teamMembers, bddScenarios] = await Promise.all([
+            api.get('/projects').catch(() => []),
+            api.get('/requirements').catch(() => []),
+            api.get('/reports').catch(() => []),
+            api.get('/defects').catch(() => []),
             api.get('/activity').catch(() => []),
             api.get('/notifications').catch(() => []),
             api.get('/releases').catch(() => []),
@@ -686,6 +817,7 @@ export const useApp = create<AppState>()(
             api.get('/self-healing').catch(() => []),
             api.get('/profile/me').catch(() => null),
             api.get('/team').catch(() => []),
+            api.get('/bdd-scenarios').catch(() => []),
           ]);
 
           if (profile) {
@@ -705,6 +837,13 @@ export const useApp = create<AppState>()(
             }
           }
 
+          const mergedPlanCaseIds: Record<string, string[]> = { ...get().planTestCaseIds };
+          for (const tp of (testPlans || [])) {
+            if (Array.isArray(tp.test_case_ids)) {
+              mergedPlanCaseIds[tp.id] = tp.test_case_ids;
+            }
+          }
+
           set({
             projects: projects || [],
             requirements: requirements || [],
@@ -715,15 +854,17 @@ export const useApp = create<AppState>()(
             releases: releases || [],
             environments: environments || [],
             testPlans: testPlans || [],
+            planTestCaseIds: mergedPlanCaseIds,
             executionRuns: executionRuns || [],
             selfHealingJobs: selfHealingJobs || [],
             teamMembers: teamMembers || [],
+            bddScenarios: bddScenarios || [],
             billing: { plan: 'business' },
             loading: false,
           });
 
           // Fetch heavier payload last.
-          const testCases = await api.get('/test-cases');
+          const testCases = await api.get('/test-cases').catch(() => []);
           set({ testCases: testCases || [] });
         } catch (error) {
           console.error("Error fetching data:", error);
@@ -734,7 +875,7 @@ export const useApp = create<AppState>()(
     }),
     {
       name: "speclane-store",
-      partialize: (state) => ({ theme: state.theme, user: state.user }),
+      partialize: (state) => ({ theme: state.theme, user: state.user, planTestCaseIds: state.planTestCaseIds }),
     }
   )
 );

@@ -630,6 +630,7 @@ router.get('/evidence/:runId/:filename', (req: Request, res: Response) => {
     return res.status(404).send('Evidence file not found.');
   }
 
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
   res.setHeader('Content-Type', sanitizedFilename.endsWith('.zip') ? 'application/zip' : 'image/png');
   res.sendFile(targetFile);
 });

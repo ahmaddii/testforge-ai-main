@@ -229,6 +229,39 @@ function ExecutedTestsPage() {
   const [isDetailOpen, setIsDetailOpen] = useState<boolean>(false);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
 
+  // Run Automated Suite Modal state
+  const [runModalOpen, setRunModalOpen] = useState(false);
+  const [runningSuite, setRunningSuite] = useState(false);
+  const [runProjectId, setRunProjectId] = useState<string>("");
+  const [runEnvId, setRunEnvId] = useState<string>("auto");
+  const [runTargetUrl, setRunTargetUrl] = useState<string>("");
+  const [runName, setRunName] = useState<string>("");
+
+  const handleTriggerAutomatedRun = async () => {
+    const pid = runProjectId || projects[0]?.id;
+    if (!pid) return toast.error("Please select a project");
+    setRunningSuite(true);
+    try {
+      await api.post("/execution-runs/execute", {
+        project_id: pid,
+        environment_id: runEnvId !== "auto" ? runEnvId : undefined,
+        environment_url: runTargetUrl.trim() || undefined,
+        run_name: runName.trim() || `Automated Suite — ${new Date().toLocaleTimeString()}`,
+        force_all: true,
+        triggered_by: "Test Execution Dashboard",
+      });
+      await fetchData();
+      toast.success("Automated Playwright execution completed and recorded!");
+      setRunModalOpen(false);
+      setRunName("");
+      setRunTargetUrl("");
+    } catch (err: any) {
+      toast.error(err?.error || err?.message || "Execution failed — ensure a target URL or environment is configured.");
+    } finally {
+      setRunningSuite(false);
+    }
+  };
+
   // Flatten execution runs into individual test executions
   const allExecutions = useMemo<FlattenedExecution[]>(() => {
     const list: FlattenedExecution[] = [];
@@ -519,7 +552,19 @@ function ExecutedTestsPage() {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <Button
+            size="sm"
+            onClick={() => {
+              if (!runProjectId && projects[0]?.id) setRunProjectId(projects[0].id);
+              setRunModalOpen(true);
+            }}
+            className="h-9 gap-2 text-xs rounded-xl bg-primary text-primary-foreground shadow-sm font-bold"
+          >
+            <Play className="h-3.5 w-3.5" />
+            Run Automated Suite
+          </Button>
+
           <Button
             variant="outline"
             size="sm"
@@ -529,18 +574,77 @@ function ExecutedTestsPage() {
             <Download className="h-3.5 w-3.5" />
             Export CSV
           </Button>
-
-          <Link to="/app/specy">
-            <Button
-              size="sm"
-              className="h-9 gap-2 text-xs rounded-xl bg-lime-600 hover:bg-lime-700 text-white shadow-sm"
-            >
-              <Bot className="h-3.5 w-3.5" />
-              Ask Specy to Run Tests
-            </Button>
-          </Link>
         </div>
       </div>
+
+      {/* Run Automated Suite Modal */}
+      <Dialog open={runModalOpen} onOpenChange={setRunModalOpen}>
+        <DialogContent className="sm:max-w-md rounded-2xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Play className="h-4 w-4 text-primary" /> Run Automated Test Suite
+            </DialogTitle>
+            <DialogDescription>
+              Execute your project&apos;s test cases with Playwright, record pass/fail &amp; duration, and capture screenshot evidence.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 py-2">
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase text-muted-foreground">Project</label>
+              <Select value={runProjectId || projects[0]?.id || ""} onValueChange={setRunProjectId}>
+                <SelectTrigger className="rounded-xl">
+                  <SelectValue placeholder="Select Project" />
+                </SelectTrigger>
+                <SelectContent>
+                  {projects.map((p) => (
+                    <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase text-muted-foreground">Registered Environment</label>
+              <Select value={runEnvId} onValueChange={setRunEnvId}>
+                <SelectTrigger className="rounded-xl">
+                  <SelectValue placeholder="Auto-select Environment" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">Auto-detect Project Environment</SelectItem>
+                  {environments.map((e) => (
+                    <SelectItem key={e.id} value={e.id}>{e.name} ({e.url})</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase text-muted-foreground">Or Target URL (Optional)</label>
+              <Input
+                placeholder="https://your-staging-app.vercel.app"
+                value={runTargetUrl}
+                onChange={(e) => setRunTargetUrl(e.target.value)}
+                className="rounded-xl text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold uppercase text-muted-foreground">Run Name (Optional)</label>
+              <Input
+                placeholder="e.g. Sprint 12 Automated Regression"
+                value={runName}
+                onChange={(e) => setRunName(e.target.value)}
+                className="rounded-xl text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button variant="outline" onClick={() => setRunModalOpen(false)} className="rounded-xl text-xs">
+                Cancel
+              </Button>
+              <Button onClick={handleTriggerAutomatedRun} disabled={runningSuite} className="rounded-xl text-xs font-bold gap-1.5">
+                {runningSuite ? "Executing Playwright..." : <><Play className="h-3.5 w-3.5" /> Start Execution</>}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
 
       {/* Summary KPI Cards */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3.5 sm:gap-4">

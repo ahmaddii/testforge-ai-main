@@ -1,0 +1,135 @@
+
+import os
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+app = FastAPI(
+    title="Specy AI Agent",
+    description="AI-powered QA assistant",
+    version="0.4.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+MODEL_NAME = "gemini-3.5-flash"
+
+SYSTEM_INSTRUCTION = """
+You are Specy, an expert software quality assurance assistant
+for an AI-powered QA workspace.
+
+Your responsibilities:
+- Generate thorough, practical software test cases.
+- Write BDD scenarios using Given, When, Then.
+- Identify positive, negative, boundary, and edge cases.
+- Help with test plans, bug reports, debugging, and Playwright.
+- Explain QA concepts clearly and accurately.
+
+Rules:
+- Answer directly. Do not reveal private reasoning.
+- Use Markdown and concise headings when helpful.
+- For test cases, include ID, scenario, preconditions,
+  steps, test data, and expected result when appropriate.
+- Never claim that you executed tests or inspected files
+  unless a tool actually performed those actions.
+- Ask a concise clarification if essential information is missing.
+- Avoid unnecessary introductions and repetitive conclusions.
+"""
+
+API_KEY = os.getenv("GEMINI_API_KEY")
+
+client = genai.Client(api_key=API_KEY) if API_KEY else None
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=10000)
+
+
+class ChatResponse(BaseModel):
+    reply: str
+    agent: str = "Specy"
+
+
+@app.get("/")
+def home():
+    return {
+        "message": "Specy AI Agent is running!",
+        "status": "healthy",
+        "provider": "Gemini",
+    }
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "provider": "Gemini",
+        "configured": client is not None,
+    }
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(request: ChatRequest):
+    user_message = request.message.strip()
+
+    if not user_message:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a message.",
+        )
+
+    if client is None:
+        raise HTTPException(
+            status_code=503,
+            detail="GEMINI_API_KEY is not configured on the backend.",
+        )
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=user_message,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_INSTRUCTION,
+                temperature=0.3,
+                max_output_tokens=1200,
+            ),
+        )
+
+        reply = (response.text or "").strip()
+
+        if not reply:
+            raise HTTPException(
+                status_code=502,
+                detail="Gemini returned an empty response. Please try again.",
+            )
+
+        return ChatResponse(reply=reply)
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        # Keep API keys and internal error details out of responses.
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "Gemini could not generate a response. "
+                "Check your API key, model access, quota, and connection."
+            ),
+        )

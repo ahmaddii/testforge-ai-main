@@ -1,6 +1,6 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMemo, useState } from "react";
-import { FolderGit2, FlaskConical, Target, Bug, AlertTriangle, Server, CheckCircle2, RefreshCw, Zap } from "lucide-react";
+import { FolderGit2, FlaskConical, Target, Bug, AlertTriangle, Server, RefreshCw, Layers, Tag, ShieldCheck } from "lucide-react";
 import { useApp } from "@/lib/store";
 import { PageSkeleton } from "@/components/page-skeleton";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -15,8 +15,14 @@ export const Route = createFileRoute("/app/")({
 });
 
 function DashboardHome() {
-  const { projects, testCases, reports, defects: allDefects, environments, loading } = useApp();
+  const { projects, testCases, testPlans, releases, planTestCaseIds, reports, defects: allDefects, environments, loading } = useApp();
   const [velocityRange, setVelocityRange] = useState<'7d' | '30d' | 'all'>('7d');
+
+  const approvalStats = useMemo(() => ({
+    approved: testCases.filter((t) => t.approval_status === "Approved").length,
+    rejected: testCases.filter((t) => t.approval_status === "Rejected").length,
+    draft: testCases.filter((t) => !t.approval_status || t.approval_status === "Draft").length,
+  }), [testCases]);
   
   const coverage = useMemo(() => {
     if (reports.length === 0) return 0;
@@ -132,10 +138,10 @@ function DashboardHome() {
         </div>
         <div className="flex items-center gap-3">
 
-          <Link to={projects.length > 0 ? "/app/test-cases" : "/app/projects"}>
+          <Link to={projects.length > 0 ? "/app/ai-generator" : "/app/projects"}>
             <Button className="dashboard-generate-button gradient-bg text-primary-foreground shadow-none border border-primary/50 relative group overflow-hidden h-10 px-6 rounded-full font-semibold">
               <GrayAgent size={100} color="#2A8BF3" eyeColor="#ffffff" />
-              <span className="relative z-10">Generate test cases</span>
+              <span className="relative z-10">AI Test Generator</span>
             </Button>
           </Link>
         </div>
@@ -295,6 +301,16 @@ function DashboardHome() {
                      </div>
                   ))}
                </div>
+               <div className="w-full pt-3 mt-1 border-t border-slate-100 dark:border-white/10 flex items-center justify-between text-[11px]">
+                  <span className="flex items-center gap-1 font-bold text-slate-500 dark:text-white/50">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-500" /> BDD Approval
+                  </span>
+                  <div className="flex items-center gap-2 font-mono font-bold">
+                    <span className="text-emerald-500">{approvalStats.approved} Apr</span>
+                    <span className="text-slate-400">{approvalStats.draft} Drf</span>
+                    <span className="text-red-500">{approvalStats.rejected} Rej</span>
+                  </div>
+               </div>
             </div>
          </div>
       </div>
@@ -357,6 +373,75 @@ function DashboardHome() {
           </div>
         );
       })()}
+
+      {/* Test Plans & Release Strategy Panel */}
+      <div className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#14120B] p-6 sm:p-8 shadow-none relative z-10">
+        <div className="flex items-center justify-between mb-6">
+          <div>
+            <h3 className="text-xl font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Layers className="h-5 w-5 text-primary" /> Test Plans &amp; Release Milestones
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-white/40 mt-0.5">
+              Live sprint plans, grouped BDD test cases, and linked release versions
+            </p>
+          </div>
+          <Link to="/app/test-plans" className="text-xs font-semibold text-primary hover:underline">
+            Manage plans ({testPlans.length})
+          </Link>
+        </div>
+
+        {testPlans.length > 0 ? (
+          <div className="grid gap-4 md:grid-cols-2">
+            {testPlans.slice(0, 4).map((plan) => {
+              const ids = planTestCaseIds[plan.id] ?? plan.test_case_ids ?? [];
+              const grouped = testCases.filter((t) => ids.includes(t.id));
+              const passedCount = grouped.filter((t) => t.status === "Passed").length;
+              const passPct = grouped.length > 0 ? Math.round((passedCount / grouped.length) * 100) : 0;
+              const linkedRel = plan.release_id ? releases.find((r) => r.id === plan.release_id) : null;
+
+              return (
+                <Link
+                  key={plan.id}
+                  to="/app/test-plans"
+                  className="p-4 rounded-2xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 hover:border-primary/50 transition-all flex flex-col gap-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-bold text-slate-900 dark:text-white truncate">{plan.name}</span>
+                    <Badge variant="outline" className="text-[10px] shrink-0">
+                      {plan.status}
+                    </Badge>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-white/50 flex-wrap">
+                    <span className="font-mono font-semibold">{plan.sprint}</span>
+                    <span>· {grouped.length} grouped case{grouped.length === 1 ? "" : "s"}</span>
+                    {linkedRel && (
+                      <span className="inline-flex items-center gap-1 text-purple-500 font-semibold">
+                        <Tag className="h-3 w-3" /> {linkedRel.version}
+                      </span>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] font-mono">
+                      <span className="text-slate-400">Pass Progress</span>
+                      <span className="text-primary font-bold">{passPct}%</span>
+                    </div>
+                    <div className="h-1.5 w-full bg-slate-200 dark:bg-white/10 rounded-full overflow-hidden">
+                      <div style={{ width: `${passPct}%` }} className="h-full bg-green-500 transition-all" />
+                    </div>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="text-center py-8 text-slate-500 dark:text-white/30 text-sm">
+            No test plans created yet.{" "}
+            <Link to="/app/test-plans" className="text-primary font-semibold hover:underline">
+              Create your first test plan
+            </Link>
+          </div>
+        )}
+      </div>
 
       <div className="grid gap-6 lg:grid-cols-2 relative z-10">
          <div className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#14120B] p-6 sm:p-8 shadow-none flex flex-col">

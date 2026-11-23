@@ -1,8 +1,61 @@
 import { createHash } from 'crypto';
+import { GoogleGenerativeAI } from '@google/generative-ai';
 import { supabase } from '../lib/supabase';
 
 const EMBED_URL =
   process.env.SPECY_AGENT_EMBED_URL || 'http://127.0.0.1:8000/embed';
+const HAS_CUSTOM_EMBED_URL = Boolean(process.env.SPECY_AGENT_EMBED_URL);
+const EMBED_TIMEOUT_MS = Number(
+  process.env.SPECY_AGENT_EMBED_TIMEOUT_MS || (HAS_CUSTOM_EMBED_URL ? 12_000 : 2_000),
+);
+const ragGenAI = process.env.GEMINI_API_KEY
+  ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
+  : null;
+
+function normalizeVector768(raw: number[]): number[] {
+  const sliced = raw.slice(0, 768);
+  let normSq = 0;
+  for (const v of sliced) normSq += v * v;
+  const norm = Math.sqrt(normSq) || 1;
+  return sliced.map((v) => v / norm);
+}
+
+async function embedWithGemini(texts: string[]): Promise<number[][]> {
+  if (!ragGenAI) {
+    throw new Error('GEMINI_API_KEY is not configured for fallback embeddings.');
+  }
+  const embedModels = ['text-embedding-004', 'gemini-embedding-001'];
+  let lastError: unknown;
+
+  for (const modelName of embedModels) {
+    try {
+      const model = ragGenAI.getGenerativeModel({ model: modelName });
+      const vectors: number[][] = [];
+      for (const text of texts) {
+        const reqPayload: any =
+          modelName === 'gemini-embedding-001'
+            ? {
+                content: { role: 'user', parts: [{ text }] },
+                outputDimensionality: 768,
+              }
+            : text;
+        const result = await model.embedContent(reqPayload);
+        const values = result?.embedding?.values;
+        if (!Array.isArray(values) || values.length < 768) {
+          throw new Error(`Invalid embedding length from ${modelName}`);
+        }
+        vectors.push(values.length === 768 ? values : normalizeVector768(values));
+      }
+      return vectors;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Gemini embedding fallback failed');
+}
 
 export type SpecySourceType =
   | 'requirement'
@@ -38,54 +91,78 @@ export interface RetrievedEvidenceResult {
 }
 
 /**
- * Generate 768-dimensional embeddings via FastAPI /embed.
+ * Generate 768-dimensional embeddings via FastAPI /embed or Gemini fallback.
  * Batches requests to keep payloads manageable.
  */
 export async function embedTexts(texts: string[]): Promise<number[][]> {
   const sanitized = texts.map((t) => t.trim()).filter((t) => t.length > 0);
   if (sanitized.length === 0) return [];
 
-  const results: number[][] = [];
-  const BATCH_SIZE = 16;
-
-  for (let start = 0; start < sanitized.length; start += BATCH_SIZE) {
-    const batch = sanitized.slice(start, start + BATCH_SIZE);
-
-    const response = await fetch(EMBED_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ texts: batch }),
-      signal: AbortSignal.timeout(60000),
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Specy embedding service error (HTTP ${response.status})`,
-      );
+  let parsedEmbedUrl: URL | null = null;
+  try {
+    parsedEmbedUrl = new URL(EMBED_URL);
+    if (!['http:', 'https:'].includes(parsedEmbedUrl.protocol)) {
+      parsedEmbedUrl = null;
     }
-
-    const payload = (await response.json()) as {
-      embeddings?: number[][];
-      dimensions?: number;
-    };
-
-    if (
-      !Array.isArray(payload.embeddings) ||
-      payload.embeddings.length !== batch.length ||
-      payload.embeddings.some(
-        (v) =>
-          !Array.isArray(v) ||
-          v.length !== 768 ||
-          v.some((n) => typeof n !== 'number' || !Number.isFinite(n)),
-      )
-    ) {
-      throw new Error('Invalid embedding vector structure returned by service.');
-    }
-
-    results.push(...payload.embeddings);
+  } catch {
+    parsedEmbedUrl = null;
   }
 
-  return results;
+  if (parsedEmbedUrl) {
+    try {
+      const results: number[][] = [];
+      const BATCH_SIZE = 16;
+
+      for (let start = 0; start < sanitized.length; start += BATCH_SIZE) {
+        const batch = sanitized.slice(start, start + BATCH_SIZE);
+
+        const response = await fetch(EMBED_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ texts: batch }),
+          signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
+        });
+
+        if (!response.ok) {
+          throw new Error(
+            `Specy embedding service error (HTTP ${response.status})`,
+          );
+        }
+
+        const payload = (await response.json()) as {
+          embeddings?: number[][];
+          dimensions?: number;
+        };
+
+        if (
+          !Array.isArray(payload.embeddings) ||
+          payload.embeddings.length !== batch.length ||
+          payload.embeddings.some(
+            (v) =>
+              !Array.isArray(v) ||
+              v.length !== 768 ||
+              v.some((n) => typeof n !== 'number' || !Number.isFinite(n)),
+          )
+        ) {
+          throw new Error('Invalid embedding vector structure returned by service.');
+        }
+
+        results.push(...payload.embeddings);
+      }
+
+      return results;
+    } catch (localEmbedErr) {
+      if (!ragGenAI) {
+        throw localEmbedErr;
+      }
+      console.warn(
+        '[Specy RAG] Local embedder unavailable, falling back to Gemini 768-dim embeddings:',
+        localEmbedErr instanceof Error ? localEmbedErr.message : String(localEmbedErr),
+      );
+    }
+  }
+
+  return embedWithGemini(sanitized);
 }
 
 /**
@@ -630,6 +707,7 @@ type RAGScope = { ownerIds: string[]; projectId: string | null; lastSyncedAt: nu
 const ragScopes = new Map<string, RAGScope>();
 const ragRefreshTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const RAG_FRESHNESS_MS = 30_000;
+const CHAT_SYNC_WAIT_MS = Number(process.env.SPECY_AGENT_CHAT_SYNC_WAIT_MS || 1500);
 const LIVE_TABLES = ['requirements', 'test_cases', 'test_plans', 'defects', 'execution_runs'] as const;
 let realtimeInitialized = false;
 
@@ -673,6 +751,46 @@ export async function ensureWorkspaceRAGFresh(options: {
     .then(() => { scope!.lastSyncedAt = Date.now(); })
     .finally(() => { scope!.syncing = undefined; });
   return scope.syncing;
+}
+
+/**
+ * Start or join a freshness sync, but keep interactive chat latency bounded.
+ * The sync continues in the background and explicit sync still waits for completion.
+ */
+export async function refreshWorkspaceRAGForChat(options: {
+  ownerIds: string[];
+  projectId?: string | null;
+}): Promise<'fresh' | 'refreshing' | 'unavailable'> {
+  if (!options.ownerIds.length) return 'unavailable';
+  const key = getScopeKey(options.ownerIds, options.projectId);
+  let scope = ragScopes.get(key);
+  if (!scope) {
+    scope = { ownerIds: [...new Set(options.ownerIds)], projectId: options.projectId || null, lastSyncedAt: 0 };
+    ragScopes.set(key, scope);
+  }
+  if (Date.now() - scope.lastSyncedAt < RAG_FRESHNESS_MS) return 'fresh';
+
+  if (!scope.syncing) {
+    scope.syncing = syncWorkspaceRAGFull(options)
+      .then(() => { scope!.lastSyncedAt = Date.now(); })
+      .finally(() => { scope!.syncing = undefined; });
+    // A background refresh may fail; retrieval still gets a chance to use the
+    // previously indexed vectors and the direct records in chat context.
+    void scope.syncing.catch((error) => {
+      console.warn(`[Specy RAG] Background refresh failed for ${key}:`, error);
+    });
+  }
+
+  try {
+    await Promise.race([
+      scope.syncing,
+      new Promise<void>((resolve) => setTimeout(resolve, CHAT_SYNC_WAIT_MS)),
+    ]);
+    return scope.syncing !== undefined ? 'refreshing' : 'fresh';
+  } catch (error) {
+    console.warn(`[Specy RAG] Chat freshness refresh failed for ${key}:`, error);
+    return 'unavailable';
+  }
 }
 
 /** Subscribe to QA table changes and refresh registered workspace indexes. */

@@ -1,5 +1,58 @@
 [
   {
+    "id": "specy-1794500434578",
+    "user_id": "c6f41b6f-de9e-4869-b519-69e5f41e6a71",
+    "project_id": null,
+    "title": "how many projects is in the spac…",
+    "messages": [
+      {
+        "role": "user",
+        "content": "how many projects is in the space ?"
+      },
+      {
+        "role": "assistant",
+        "content": "Workspace evidence does not answer this workspace-specific question.",
+        "sources": [],
+        "model_used": "gemini:gemini-3.5-flash-lite",
+        "execution_run": null
+      }
+    ],
+    "created_at": "2026-11-12T16:25:44.384Z",
+    "updated_at": "2026-11-12T16:25:44.384Z"
+  },
+  {
+    "id": "specy-1794499768532",
+    "user_id": "c6f41b6f-de9e-4869-b519-69e5f41e6a71",
+    "project_id": null,
+    "title": "hi",
+    "messages": [
+      {
+        "role": "user",
+        "content": "hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hi! I’m Specy. I can help with your requirements, test cases, defects, and Playwright runs. What are you working on?",
+        "sources": [],
+        "model_used": "Specy instant reply",
+        "execution_run": null
+      },
+      {
+        "role": "user",
+        "content": "who are you"
+      },
+      {
+        "role": "assistant",
+        "content": "I am Specy, a practical software QA assistant. I help answer general questions as well as software QA testing questions.",
+        "sources": [],
+        "model_used": "gemini:gemini-3.5-flash",
+        "execution_run": null
+      }
+    ],
+    "created_at": "2026-11-12T16:13:29.181Z",
+    "updated_at": "2026-11-12T16:13:29.181Z"
+  },
+  {
     "id": "specy-1792779155612",
     "user_id": "89d607ca-1ed2-4803-9776-f9eb3d3fcc07",
     "project_id": null,

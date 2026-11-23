@@ -4,6 +4,7 @@ import { Search, History, Filter, Database, ArrowUpRight } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { useApp } from "@/lib/store";
+import { toast } from "sonner";
 
 export const Route = createFileRoute("/app/activity")({
   component: ActivityPage,
@@ -16,10 +17,42 @@ function ActivityPage() {
   const [filterCat, setFilterCat] = useState<string>("ALL");
 
   const filtered = activities.filter((a) => {
-    const matchQuery = a.action.toLowerCase().includes(search.toLowerCase()) || (a.details || "").toLowerCase().includes(search.toLowerCase());
+    const matchQuery =
+      a.action.toLowerCase().includes(search.toLowerCase()) ||
+      (a.details || "").toLowerCase().includes(search.toLowerCase()) ||
+      (a.actor_name || "").toLowerCase().includes(search.toLowerCase());
     const matchCat = filterCat === "ALL" || a.category.toUpperCase() === filterCat.toUpperCase();
     return matchQuery && matchCat;
   });
+
+  const exportAuditCsv = () => {
+    if (filtered.length === 0) {
+      toast.info("No audit records to export.");
+      return;
+    }
+    const escape = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const headers = ["Timestamp", "Operator", "Email", "Category", "Action", "Details", "IP Address"];
+    const rows = filtered.map((item) => [
+      new Date(item.created_at).toISOString(),
+      item.actor_name || (item.user_id === currentUser?.id ? currentUser?.name || "You" : "Team Member"),
+      item.actor_email || (item.user_id === currentUser?.id ? currentUser?.email || "" : ""),
+      item.category,
+      item.action,
+      item.details || "",
+      item.ip_address || "127.0.0.1",
+    ]);
+    const csv = [headers, ...rows].map((r) => r.map(escape).join(",")).join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `speclane-audit-log-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    toast.success(`Exported ${filtered.length} audit records to CSV`);
+  };
 
   return (
     <div className="container mx-auto p-4 sm:p-6 space-y-8 max-w-7xl relative">
@@ -37,6 +70,7 @@ function ActivityPage() {
         <div className="flex items-center gap-3">
           <Button
             variant="outline"
+            onClick={exportAuditCsv}
             className="border-slate-200 dark:border-white/10 bg-white dark:bg-[#14120B] hover:bg-slate-50 dark:hover:bg-white/5 text-slate-700 dark:text-white rounded-full px-5 h-10 shadow-sm flex items-center gap-2 text-xs font-semibold transition-all hover:scale-[1.02]"
           >
             <Database className="h-4 w-4 text-primary" /> Export Audit Records
@@ -82,17 +116,25 @@ function ActivityPage() {
         </div>
         <div className="divide-y divide-slate-100 dark:divide-white/5">
           {filtered.map((item) => {
-            const userName = item.user_id === currentUser?.id ? (currentUser?.name || "You") : "Team Operator";
-            const userEmail = item.user_id === currentUser?.id ? (currentUser?.email || "operator@speclane.internal") : "operator@speclane.internal";
+            const userName =
+              item.actor_name ||
+              (item.user_id === currentUser?.id ? currentUser?.name || "You" : "Team Member");
+            const userEmail =
+              item.actor_email ||
+              (item.user_id === currentUser?.id ? currentUser?.email || "" : "Workspace Member");
             const dateStr = new Date(item.created_at).toLocaleString();
 
             return (
               <div key={item.id} className="p-4 px-6 grid grid-cols-12 gap-4 items-center hover:bg-slate-50 dark:hover:bg-white/[0.02] transition-colors duration-150">
                 {/* User info */}
                 <div className="col-span-4 flex items-center gap-3 min-w-0">
-                  <div className="h-10 w-10 rounded-full bg-primary/10 border border-primary/20 flex items-center justify-center text-primary font-bold text-sm shrink-0 uppercase shadow-sm">
-                    {userName.charAt(0)}
-                  </div>
+                  {item.actor_avatar ? (
+                    <img src={item.actor_avatar} alt={userName} className="h-10 w-10 rounded-full object-cover border border-primary/20 shrink-0 shadow-sm" />
+                  ) : (
+                    <div className="h-10 w-10 rounded-full bg-primary/10 border border-primary/20 flex items-center justify-center text-primary font-bold text-sm shrink-0 uppercase shadow-sm">
+                      {userName.charAt(0)}
+                    </div>
+                  )}
                   <div className="min-w-0 flex-1">
                     <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{userName}</div>
                     <div className="text-xs text-slate-500 dark:text-white/50 truncate font-mono">{userEmail}</div>

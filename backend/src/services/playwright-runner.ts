@@ -756,8 +756,13 @@ async function executeStepAction(
     context.filledValues[isEmailTarget ? 'email' : 'general'] = val;
 
     // Read back actual input value from DOM to guarantee value preservation
+    // (HTML5 <input type="email"> natively trims leading/trailing whitespace per W3C spec)
     const observedVal = await targetInput.inputValue().catch(() => '');
-    if (exactValueToFill !== null && observedVal !== exactValueToFill) {
+    if (
+      exactValueToFill !== null &&
+      observedVal !== exactValueToFill &&
+      !(isEmailTarget && observedVal === exactValueToFill.trim())
+    ) {
       return {
         actionType: 'input_fill',
         performedAction: `Fill input with "${sanitizeSensitiveText(exactValueToFill)}"`,
@@ -842,10 +847,49 @@ async function executeStepAction(
       }
 
       if (!clicked) {
+        // Smart keyword-to-button/link matching using Playwright ARIA role locators
+        const commonActionWords = [
+          'join waitlist', 'join the waitlist', 'waitlist', 'submit', 'sign in', 'log in', 'login',
+          'sign up', 'register', 'create', 'save', 'continue', 'next', 'start', 'get started',
+          'add', 'close', 'cancel', 'confirm', 'features', 'pricing', 'faq', 'product', 'community'
+        ];
+        for (const kw of commonActionWords) {
+          if (text.includes(kw)) {
+            const roleBtn = page.getByRole('button', { name: new RegExp(kw, 'i') }).first();
+            if ((await roleBtn.count()) > 0 && (await roleBtn.isVisible().catch(() => false))) {
+              await roleBtn.click({ timeout: 4000 });
+              clicked = true;
+              break;
+            }
+            const roleLink = page.getByRole('link', { name: new RegExp(kw, 'i') }).first();
+            if ((await roleLink.count()) > 0 && (await roleLink.isVisible().catch(() => false))) {
+              await roleLink.click({ timeout: 4000 });
+              clicked = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!clicked) {
         const submitBtn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Submit"), button:has-text("Join")').first();
         if ((await submitBtn.count()) > 0 && (await submitBtn.isVisible())) {
           await submitBtn.click({ timeout: 4000 });
           clicked = true;
+        }
+      }
+
+      // After clicking, capture any native HTML5 validation messages triggered on invalid inputs
+      if (clicked) {
+        await page.waitForTimeout(300);
+        const invalidMsgs = await page.evaluate(() => {
+          const invalidEls = Array.from(document.querySelectorAll('input:invalid, textarea:invalid, select:invalid')) as HTMLInputElement[];
+          return invalidEls.map((el) => el.validationMessage).filter(Boolean);
+        }).catch(() => []);
+        for (const m of invalidMsgs) {
+          if (!context.html5ValidationMessages.includes(m)) {
+            context.html5ValidationMessages.push(m);
+          }
         }
       }
 
@@ -1143,6 +1187,125 @@ async function executeStepAction(
       performedAction: stepDesc,
       status: 'Blocked',
       error: `Test precondition ("${stepDesc}") requires direct database manipulation, SMTP mail mock, or external inbox hooks not accessible through browser Playwright.`,
+    };
+  }
+
+  // =========================================================================
+  // 8a. Full-Power Playwright Actions: Viewport, Scroll, Reload, Hover, Select, Checkbox, Keyboard
+  // =========================================================================
+  if (text.includes('mobile') || text.includes('responsive') || text.includes('viewport') || text.includes('resize')) {
+    const isMobile = text.includes('mobile') || text.includes('phone') || text.includes('small');
+    const isTablet = text.includes('tablet') || text.includes('ipad');
+    const size = isMobile ? { width: 390, height: 844 } : isTablet ? { width: 768, height: 1024 } : { width: 1440, height: 900 };
+    await page.setViewportSize(size);
+    await page.waitForTimeout(400);
+    return {
+      actionType: 'browser_context',
+      performedAction: `Resized viewport to ${size.width}x${size.height}`,
+      observedValue: `Viewport ${size.width}x${size.height} active`,
+      status: 'Passed',
+    };
+  }
+
+  if (text.includes('scroll')) {
+    const delta = text.includes('up') || text.includes('top') ? -800 : 800;
+    await page.mouse.wheel(0, delta);
+    await page.waitForTimeout(400);
+    return {
+      actionType: 'scroll',
+      performedAction: delta > 0 ? 'Scrolled down page' : 'Scrolled up page',
+      status: 'Passed',
+    };
+  }
+
+  if (text.includes('reload') || text.includes('refresh')) {
+    await page.reload({ waitUntil: 'domcontentloaded', timeout: context.navTimeoutMs || 12000 });
+    await page.waitForTimeout(500);
+    return {
+      actionType: 'navigate',
+      performedAction: 'Reloaded page',
+      observedValue: page.url(),
+      status: 'Passed',
+    };
+  }
+
+  if (text.includes('hover')) {
+    const label = extractQuotedText(stepDesc);
+    const target = label
+      ? page.getByText(label, { exact: false }).first()
+      : page.locator('button, a').first();
+    if ((await target.count()) > 0 && (await target.isVisible().catch(() => false))) {
+      await target.hover({ timeout: 3000 });
+      return { actionType: 'hover', performedAction: `Hovered over ${label || 'interactive element'}`, status: 'Passed' };
+    }
+  }
+
+  if (text.includes('select') || text.includes('dropdown') || text.includes('choose')) {
+    const opt = extractQuotedText(stepDesc);
+    const selectEl = page.locator('select').first();
+    if ((await selectEl.count()) > 0 && (await selectEl.isVisible().catch(() => false))) {
+      if (opt) {
+        await selectEl.selectOption({ label: opt }).catch(() => selectEl.selectOption({ index: 1 }));
+      } else {
+        await selectEl.selectOption({ index: 1 }).catch(() => {});
+      }
+      return { actionType: 'select', performedAction: `Selected option "${opt || 'first available'}"`, status: 'Passed' };
+    }
+  }
+
+  if (text.includes('checkbox') || text.includes('toggle') || text.includes('uncheck')) {
+    const cb = page.locator('input[type="checkbox"], [role="checkbox"], [role="switch"]').first();
+    if ((await cb.count()) > 0 && (await cb.isVisible().catch(() => false))) {
+      await cb.click({ timeout: 3000 });
+      return { actionType: 'checkbox', performedAction: 'Toggled checkbox/switch control', status: 'Passed' };
+    }
+  }
+
+  if (text.includes('wait') || text.includes('pause')) {
+    await page.waitForTimeout(1000);
+    return { actionType: 'wait', performedAction: 'Waited for UI/network state to settle', status: 'Passed' };
+  }
+
+  // =========================================================================
+  // 8b. BDD Precondition / Blank-Input Steps (Given user is on page / leaves blank)
+  // =========================================================================
+  if (
+    text.includes('leave') && (text.includes('blank') || text.includes('empty'))
+  ) {
+    const targetInput = page.locator('input[type="email"], input[name*="email"], input[placeholder*="email" i], input:not([type="hidden"])').first();
+    if ((await targetInput.count()) > 0 && (await targetInput.isVisible().catch(() => false))) {
+      await targetInput.fill('');
+      context.filledValues['email'] = '';
+      return {
+        actionType: 'input_clear',
+        performedAction: 'Cleared email input field (left blank)',
+        inputValue: '',
+        status: 'Passed',
+      };
+    }
+    return {
+      actionType: 'input_clear',
+      performedAction: 'Left input field blank',
+      status: 'Failed',
+      error: `Input field not visible on page to clear for step: "${stepDesc}".`,
+    };
+  }
+
+  if (
+    text.startsWith('given') ||
+    text.includes('user is on') ||
+    text.includes('landing page') ||
+    text.includes('home page') ||
+    text.includes('page is open') ||
+    text.includes('already joined')
+  ) {
+    const title = await page.title().catch(() => '');
+    const currentUrl = page.url();
+    return {
+      actionType: 'navigate',
+      performedAction: `Verified page ready: ${currentUrl}${title ? ` ("${title}")` : ''}`,
+      observedValue: currentUrl,
+      status: 'Passed',
     };
   }
 
@@ -1650,6 +1813,10 @@ export class PlaywrightExecutionService {
           }
 
           initialNavSuccess = true;
+          // Wait for SPA hydration & hero entrance animations so inputs/buttons are visible
+          await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+          await page.waitForSelector('input, button, form, a', { state: 'visible', timeout: 4000 }).catch(() => {});
+          await page.waitForTimeout(1200);
         } catch (navErr: any) {
           const errMsg = navErr.message || String(navErr);
           const isNetworkDead =

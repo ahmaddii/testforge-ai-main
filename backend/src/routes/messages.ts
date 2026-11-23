@@ -3,6 +3,8 @@ import { supabase } from '../lib/supabase';
 import { authenticate } from '../middleware/auth';
 import { getAccessibleOwnerIds, getPrimaryOwnerId } from '../lib/access';
 
+import { getUserMetadata } from './notifications';
+
 const router = Router();
 
 /**
@@ -28,22 +30,26 @@ router.get('/', authenticate, async (req: Request, res: Response) => {
 
   const rows = data || [];
   
-  // Enrich with user emails manually
+  // Enrich with real user profile metadata (full_name, avatar_url, email)
   const userIds = Array.from(new Set(rows.map((r: any) => r.user_id)));
-  const userEmailById: Record<string, string> = {};
-  for (const uid of userIds) {
-    try {
-      const { data: userObj } = await (supabase.auth.admin as any).getUserById(uid);
-      if (userObj?.user?.email) userEmailById[uid] = userObj.user.email;
-    } catch {
-      // ignore errors for missing users
-    }
-  }
+  const userMetaById: Record<string, { name: string; avatar: string; email: string }> = {};
+  await Promise.all(
+    userIds.map(async (uid) => {
+      userMetaById[uid] = await getUserMetadata(uid);
+    }),
+  );
 
-  const enriched = rows.map((r: any) => ({
-    ...r,
-    profiles: { email: userEmailById[r.user_id] || 'Team Member' }
-  }));
+  const enriched = rows.map((r: any) => {
+    const meta = userMetaById[r.user_id];
+    return {
+      ...r,
+      profiles: {
+        email: meta?.email || 'Team Member',
+        full_name: meta?.name || meta?.email?.split('@')[0] || 'Team Member',
+        avatar_url: meta?.avatar || '',
+      },
+    };
+  });
 
   res.json(enriched);
 });

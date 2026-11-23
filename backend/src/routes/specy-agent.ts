@@ -3,7 +3,7 @@ import { authenticate } from '../middleware/auth';
 import { getAccessibleOwnerIds, getProjectWithAccess, getPrimaryOwnerId } from '../lib/access';
 import { supabase } from '../lib/supabase';
 import {
-  ensureWorkspaceRAGFresh,
+  refreshWorkspaceRAGForChat,
   retrieveEvidence,
   SpecySourceMetadata,
 } from '../services/specy-rag';
@@ -11,7 +11,17 @@ import { executeProjectTests } from './execution-runs';
 import { SuiteExecutionSummary, sanitizeSensitiveText } from '../services/playwright-runner';
 import { classifySpecyIntent, ClassifiedIntent, hasExecutionNegation } from '../services/specy-intent';
 import { GitHubService } from '../services/github';
-import { generateExecutionTriage, generateFailureInvestigation, generateSpecyResponse, generateTestCases } from '../services/gemini';
+import {
+  generateBDDScenarios,
+  generateExecutionTriage,
+  generateFailureInvestigation,
+  generateSpecyResponse,
+  generateTestCases,
+  inspectLivePageWithAI,
+  reviewAndOptimizeTestCases,
+} from '../services/gemini';
+import { chromium } from 'playwright';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { inspectSavedArtifact, hasMaterialEvidenceChanged } from '../services/qa-investigation-evidence';
@@ -53,12 +63,155 @@ function saveFallbackSessions(sessions: StoredSpecySession[]) {
 
 const router = Router();
 
-function asksForWorkspaceEvidence(message: string): boolean {
-  const resources = '(?:requirements?|test\\s+cases?|defects?|runs?|plans?|results?|coverage|history|executions?)';
-  return /\b(our|my|selected\s+project|current\s+project|this\s+project|in\s+(?:the|our)\s+workspace|in\s+(?:the|our)\s+project|execution\s+run|run\s+history|test\s+history|requirements?\s+for|tests?\s+for|defect\s+in)\b/i.test(message) ||
-    new RegExp(`\\b(?:latest|last|recent|pending|existing|saved)\\s+${resources}\\b`, 'i').test(message) ||
-    new RegExp(`\\b(?:how\\s+many|which|do\\s+we\\s+have|have\\s+we|did\\s+we)\\b.{0,45}\\b${resources}\\b`, 'i').test(message) ||
-    new RegExp(`\\b(show|list|find)\\s+(?:me\\s+)?(?:our|my|the|all|any|pending|latest|last|recent|existing|saved)?\\s*${resources}\\b`, 'i').test(message);
+function readJsonArrayFallback(filename: string): any[] {
+  try {
+    const filePath = path.join(chatFallbackDir, filename);
+    if (!fs.existsSync(filePath)) return [];
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeJsonArrayFallback(filename: string, items: any[]) {
+  try {
+    if (!fs.existsSync(chatFallbackDir)) fs.mkdirSync(chatFallbackDir, { recursive: true });
+    fs.writeFileSync(path.join(chatFallbackDir, filename), JSON.stringify(items, null, 2));
+  } catch (err) {
+    console.error(`Failed to write ${filename}:`, err);
+  }
+}
+
+/** Keyword-overlap RAG fallback when pgvector is uninitialized or returns zero semantic matches. */
+function keywordRetrieveFallback(
+  query: string,
+  collections: Array<{ source_type: SpecySourceMetadata['source_type'] | string; rows: any[]; titleKey: string; textKeys: string[] }>,
+  limit = 6,
+): { sources: SpecySourceMetadata[]; contextText: string } {
+  const tokens = Array.from(
+    new Set(
+      query
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length > 2),
+    ),
+  );
+  const scored: Array<{ source: SpecySourceMetadata; snippet: string; score: number }> = [];
+
+  for (const col of collections) {
+    for (const row of col.rows) {
+      if (!row?.id) continue;
+      const title = String(row[col.titleKey] || 'Untitled');
+      const body = col.textKeys.map((k) => String(row[k] || '')).filter(Boolean).join(' | ');
+      const haystack = `${title} ${body}`.toLowerCase();
+      let hits = 0;
+      for (const tok of tokens) {
+        if (haystack.includes(tok)) hits++;
+      }
+      const sim = tokens.length > 0 ? Math.min(0.95, 0.4 + (hits / Math.max(2, tokens.length)) * 0.55) : 0.6;
+      if (hits > 0 || scored.length < limit) {
+        scored.push({
+          score: hits > 0 ? 10 + hits : 0.1,
+          snippet: `${col.source_type.toUpperCase()} "${title}": ${body.slice(0, 320)}`,
+          source: {
+            id: String(row.id),
+            title,
+            source_type: col.source_type as any,
+            similarity: Number(sim.toFixed(2)),
+            project_id: row.project_id || null,
+            snippet: body.slice(0, 220),
+          },
+        });
+      }
+    }
+  }
+
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.slice(0, limit);
+  return {
+    sources: top.map((t) => t.source),
+    contextText: top.map((t) => t.snippet).join('\n\n'),
+  };
+}
+
+function savePlanMetaEntry(planId: string, testCaseIds: string[], releaseId: string | null) {
+  try {
+    const metaFile = path.join(chatFallbackDir, 'test_plan_meta.json');
+    let map: Record<string, { test_case_ids?: string[]; release_id?: string | null }> = {};
+    if (fs.existsSync(metaFile)) {
+      map = JSON.parse(fs.readFileSync(metaFile, 'utf-8')) || {};
+    }
+    map[planId] = { test_case_ids: testCaseIds, release_id: releaseId };
+    if (!fs.existsSync(chatFallbackDir)) fs.mkdirSync(chatFallbackDir, { recursive: true });
+    fs.writeFileSync(metaFile, JSON.stringify(map, null, 2));
+  } catch (err) {
+    console.error('Failed to update test_plan_meta.json:', err);
+  }
+}
+
+function buildSuggestedActions(mode: string, projectName?: string): Array<{ label: string; prompt: string }> {
+  const proj = projectName || 'the current project';
+  switch (mode) {
+    case 'live_url_inspection':
+      return [
+        { label: `Generate BDD Scenarios`, prompt: `Generate BDD Gherkin scenarios for ${proj}` },
+        { label: `Run Playwright Suite`, prompt: `Run all test cases for ${proj}` },
+        { label: `Log UI Issue`, prompt: `Log a high severity defect for ${proj}: Visual or UX issue observed during live inspection` },
+      ];
+    case 'defect_investigation':
+      return [
+        { label: `Log Defect for Failure`, prompt: `Log a high severity defect for the latest failed test case in ${proj}` },
+        { label: `Re-run Failed Suite`, prompt: `Re-run all test cases for ${proj}` },
+        { label: `Run AI Quality Review`, prompt: `Review test cases for ${proj} for missing scenarios and edge cases` },
+      ];
+    case 'test_execution':
+      return [
+        { label: `Investigate Failures`, prompt: `Why did my recent tests fail in ${proj}?` },
+        { label: `Audit Run Evidence`, prompt: `Audit the saved execution evidence for ${proj}` },
+        { label: `Create Release Test Plan`, prompt: `Create a test plan for Sprint 1 for ${proj}` },
+      ];
+    case 'ai_review':
+      return [
+        { label: `Generate BDD Scenarios`, prompt: `Generate BDD Gherkin scenarios for ${proj}` },
+        { label: `Re-run Test Suite`, prompt: `Re-run all test cases for ${proj}` },
+        { label: `Create Sprint Test Plan`, prompt: `Create a test plan for Sprint 1 for ${proj}` },
+      ];
+    case 'bdd_generation':
+      return [
+        { label: `Generate Test Cases`, prompt: `Generate test cases for ${proj}` },
+        { label: `Review Test Suite`, prompt: `Review test cases for ${proj} for duplicates and coverage gaps` },
+        { label: `Run Playwright Suite`, prompt: `Run all test cases for ${proj}` },
+      ];
+    case 'test_generation':
+      return [
+        { label: `Run All Test Cases`, prompt: `Run all test cases for ${proj}` },
+        { label: `Create Test Plan`, prompt: `Create a test plan for Sprint 1 for ${proj}` },
+        { label: `Run AI Quality Review`, prompt: `Review test cases for ${proj} for duplicates and gaps` },
+      ];
+    case 'test_plan_creation':
+      return [
+        { label: `Run All Test Cases`, prompt: `Run all test cases for ${proj}` },
+        { label: `Run AI Test Review`, prompt: `Review test cases for ${proj} for quality and missing scenarios` },
+      ];
+    case 'defect_creation':
+      return [
+        { label: `Investigate Failures`, prompt: `Why did my tests fail in ${proj}?` },
+        { label: `Re-run Test Cases`, prompt: `Re-run all test cases for ${proj}` },
+      ];
+    case 'requirement_creation':
+      return [
+        { label: `Generate Test Cases`, prompt: `Generate test cases for ${proj}` },
+        { label: `Generate BDD Scenarios`, prompt: `Generate BDD Gherkin scenarios for ${proj}` },
+      ];
+    default:
+      return [
+        { label: `Review Suite Quality`, prompt: `Review test cases for ${proj} for duplicates and missing scenarios` },
+        { label: `Re-run Playwright Tests`, prompt: `Re-run all test cases for ${proj}` },
+        { label: `Create Sprint Test Plan`, prompt: `Create a test plan for Sprint 1 for ${proj}` },
+      ];
+  }
 }
 
 /**
@@ -251,6 +404,13 @@ async function handleSpecyChat(
   }
 
   const qaTools = req.body?.qa_tools || {};
+  const chatHistory: Array<{ role: string; content: string }> = Array.isArray(req.body?.history)
+    ? req.body.history
+        .slice(-10)
+        .filter((m: any) => m && typeof m.content === 'string')
+        .map((m: any) => ({ role: String(m.role || 'user'), content: m.content.slice(0, 1500) }))
+    : [];
+
   let classified: ClassifiedIntent = explicitMode
     ? { intent: explicitMode as any, confidence: 1.0, reasoning: 'Explicit endpoint mode' }
     : classifySpecyIntent(message);
@@ -258,26 +418,23 @@ async function handleSpecyChat(
     classified = { ...classified, intent: 'workspace_query' };
   }
 
-  if (!explicitMode && classified.intent === 'workspace_query' && !asksForWorkspaceEvidence(message)) {
-    try {
-      const answer = await generateSpecyResponse({
-        message,
-        workspaceContext: { note: 'This is a general question; no workspace facts were requested.' },
-        retrievedContext: '',
-      });
-      return res.json({
-        reply: answer.reply,
-        agent: 'Specy',
-        mode: 'standard_chat',
-        sources: [],
-        model_used: `gemini:${answer.model}`,
-        project_id: null,
-      });
-    } catch (error: any) {
-      console.error('[Specy] General response failed:', error);
-      return res.status(503).json({ error: 'Specy could not generate a response. Check the Gemini API configuration and retry.' });
+  const startStreamIfWanted = () => {
+    if (wantsProgressStream && !progressStreamStarted) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+      progressStreamStarted = true;
     }
-  }
+  };
+
+  const sendFinal = (payload: Record<string, unknown>) => {
+    if (progressStreamStarted) {
+      sendProgress({ type: 'complete', ...payload });
+      return res.end();
+    }
+    return res.json(payload);
+  };
 
   const rawProjectId = req.body?.project_id;
   let projectId: string | null =
@@ -289,7 +446,7 @@ async function handleSpecyChat(
     const userId = (req as any).user!.id;
     const ownerIds = await getAccessibleOwnerIds(userId);
 
-    // Resolve target project
+    // Resolve target project (explicit ID, project name mention, single project, or most recent for action tools)
     let targetProject: any = null;
     if (projectId) {
       const { project } = await getProjectWithAccess(projectId, userId);
@@ -299,18 +456,31 @@ async function handleSpecyChat(
         .from('projects')
         .select('*')
         .in('user_id', ownerIds)
-        .limit(5);
+        .order('created_at', { ascending: false })
+        .limit(25);
 
-      if (userProjects && userProjects.length === 1) {
-        projectId = userProjects[0].id;
-        targetProject = userProjects[0];
-      } else if (userProjects && userProjects.length > 1) {
+      if (userProjects && userProjects.length > 0) {
         const matched = userProjects.find((p) =>
-          message.toLowerCase().includes(p.name.toLowerCase())
+          message.toLowerCase().includes(String(p.name || '').toLowerCase()),
         );
+        const actionRequiresProject = [
+          'test_execution',
+          'test_generation',
+          'bdd_generation',
+          'test_plan_creation',
+          'ai_review',
+          'defect_creation',
+          'requirement_creation',
+          'repository_analysis',
+          'audit_inspection',
+        ].includes(classified.intent);
+
         if (matched) {
           projectId = matched.id;
           targetProject = matched;
+        } else if (userProjects.length === 1 || actionRequiresProject) {
+          projectId = userProjects[0].id;
+          targetProject = userProjects[0];
         }
       }
     }
@@ -338,6 +508,536 @@ async function handleSpecyChat(
     }
 
     const primaryOwnerId = targetProject?.user_id || (await getPrimaryOwnerId(userId));
+
+    // =========================================================================
+    // INTENT 0A: Live URL / Browser QA Inspection (Playwright + Gemini Vision)
+    // =========================================================================
+    if (classified.intent === 'live_url_inspection' && classified.explicitUrl) {
+      startStreamIfWanted();
+      const inspectUrl = classified.explicitUrl;
+      sendProgress({ type: 'progress', message: `Launching headless Chromium for ${inspectUrl}…` });
+
+      const liveRunId = `live-${Date.now()}`;
+      const liveEvidenceDir = path.join(chatFallbackDir, 'evidence', liveRunId);
+      let browser: any = null;
+      const startTime = Date.now();
+      const consoleErrors: string[] = [];
+      const failedRequests: string[] = [];
+
+      try {
+        browser = await chromium.launch({ headless: true });
+        const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const page = await context.newPage();
+
+        page.on('console', (msg: any) => {
+          if (msg.type() === 'error') {
+            consoleErrors.push(sanitizeSensitiveText(msg.text()).slice(0, 300));
+          }
+        });
+        page.on('pageerror', (err: any) => {
+          consoleErrors.push(sanitizeSensitiveText(err?.message || String(err)).slice(0, 300));
+        });
+        page.on('response', (resp: any) => {
+          if (resp.status() >= 400) {
+            failedRequests.push(`${resp.status()} ${resp.request().method()} ${sanitizeSensitiveText(resp.url()).slice(0, 200)}`);
+          }
+        });
+
+        const response = await page.goto(inspectUrl, { waitUntil: 'domcontentloaded', timeout: 25000 });
+        await page.waitForLoadState('networkidle', { timeout: 6000 }).catch(() => {});
+        await page.waitForTimeout(1200);
+        const loadTimeMs = Date.now() - startTime;
+
+        sendProgress({ type: 'progress', message: 'Capturing DOM structure, forms, console/network errors, and screenshot…' });
+
+        const domTelemetry = await page.evaluate(() => {
+          const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
+            .slice(0, 12)
+            .map((el) => ({ tag: el.tagName.toLowerCase(), text: (el.textContent || '').trim().slice(0, 120) }))
+            .filter((h) => h.text.length > 0);
+          const inputs = Array.from(document.querySelectorAll('input, textarea, select'))
+            .slice(0, 20)
+            .map((el: any) => ({
+              tag: el.tagName.toLowerCase(),
+              type: el.type || 'text',
+              name: el.name || el.id || null,
+              placeholder: el.placeholder || null,
+              required: Boolean(el.required),
+            }));
+          const buttons = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'))
+            .slice(0, 20)
+            .map((el: any) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 80))
+            .filter(Boolean);
+          const imagesWithoutAlt = Array.from(document.querySelectorAll('img')).filter(
+            (img) => !img.getAttribute('alt')?.trim(),
+          ).length;
+
+          return {
+            title: document.title,
+            finalUrl: window.location.href,
+            headings,
+            formsCount: document.querySelectorAll('form').length,
+            inputs,
+            buttons,
+            linksCount: document.querySelectorAll('a[href]').length,
+            imagesWithoutAlt,
+            textPreview: (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 1500),
+          };
+        });
+
+        fs.mkdirSync(liveEvidenceDir, { recursive: true });
+        const screenshotPath = path.join(liveEvidenceDir, 'inspect.png');
+        const screenshotBuf = await page.screenshot({ path: screenshotPath, fullPage: false });
+        const screenshotBase64 = screenshotBuf.toString('base64');
+        const screenshotUrl = `/api/execution-runs/evidence/${liveRunId}/inspect.png`;
+
+        const telemetry = {
+          url: inspectUrl,
+          httpStatus: response?.status() ?? null,
+          loadTimeMs,
+          ...domTelemetry,
+          consoleErrorsCount: consoleErrors.length,
+          consoleErrors: consoleErrors.slice(0, 10),
+          failedRequestsCount: failedRequests.length,
+          failedRequests: failedRequests.slice(0, 10),
+        };
+
+        sendProgress({ type: 'progress', message: 'Analyzing rendered page screenshot & telemetry with Gemini Vision…' });
+
+        let report = '';
+        let modelUsed = 'playwright-telemetry';
+        try {
+          const ai = await inspectLivePageWithAI({
+            url: inspectUrl,
+            telemetry,
+            screenshotBase64,
+            userPrompt: message,
+          });
+          report = ai.report;
+          modelUsed = `playwright+gemini:${ai.model}`;
+        } catch (visionErr) {
+          console.warn('[Specy Live Inspect] Gemini Vision unavailable, using telemetry summary:', visionErr);
+          report = `### 🌐 Live Page Inspection: ${domTelemetry.title || inspectUrl}
+
+- **URL:** \`${domTelemetry.finalUrl}\`
+- **HTTP Status:** \`${telemetry.httpStatus ?? 'Unknown'}\` • **Load Time:** \`${loadTimeMs}ms\`
+- **Interactive Controls:** ${domTelemetry.formsCount} form(s), ${domTelemetry.inputs.length} input(s), ${domTelemetry.buttons.length} button(s), ${domTelemetry.linksCount} link(s)
+- **Console Errors:** ${consoleErrors.length} • **Failed Requests:** ${failedRequests.length} • **Images missing alt:** ${domTelemetry.imagesWithoutAlt}`;
+        }
+
+        return sendFinal({
+          reply: report,
+          agent: 'Specy',
+          mode: 'live_url_inspection',
+          screenshot_url: screenshotUrl,
+          live_inspection: {
+            url: telemetry.finalUrl,
+            status: telemetry.httpStatus,
+            loadTimeMs,
+            consoleErrorsCount: consoleErrors.length,
+            failedRequestsCount: failedRequests.length,
+            inputsCount: domTelemetry.inputs.length,
+            buttonsCount: domTelemetry.buttons.length,
+            screenshot_url: screenshotUrl,
+          },
+          suggested_actions: buildSuggestedActions('live_url_inspection', targetProject?.name),
+          sources: [],
+          model_used: modelUsed,
+          project_id: projectId,
+        });
+      } catch (inspectErr: any) {
+        return sendFinal({
+          reply: `### ⚠️ Live Browser Inspection Could Not Reach Target\n\nI tried opening \`${inspectUrl}\` in headless Chromium, but hit an error:\n\n\`${inspectErr?.message || 'Navigation failed'}\`\n\nMake sure the server is running and reachable from this machine, then retry.`,
+          agent: 'Specy',
+          mode: 'live_url_inspection',
+          sources: [],
+          project_id: projectId,
+        });
+      } finally {
+        if (browser) await browser.close().catch(() => {});
+      }
+    }
+
+    // =========================================================================
+    // INTENT 0B: Autonomous Defect Logging
+    // =========================================================================
+    if (classified.intent === 'defect_creation') {
+      startStreamIfWanted();
+      if (!projectId || !targetProject) {
+        return sendFinal({
+          reply: 'Please select a project first before logging a defect.',
+          agent: 'Specy',
+          mode: 'defect_creation',
+          sources: [],
+        });
+      }
+
+      sendProgress({ type: 'progress', message: `Logging defect for ${targetProject.name}…` });
+      const sevMap: Record<string, 'Critical' | 'Major' | 'Minor'> = {
+        Critical: 'Critical',
+        High: 'Major',
+        Medium: 'Major',
+        Low: 'Minor',
+      };
+      const dbSeverity = sevMap[classified.defectSeverity || 'High'] || 'Major';
+
+      // Auto-link latest failed test case if available
+      let linkedCaseId: string | null = null;
+      const { data: failedCases } = await supabase
+        .from('test_cases')
+        .select('id, title')
+        .eq('project_id', projectId)
+        .eq('status', 'Failed')
+        .order('created_at', { ascending: false })
+        .limit(1);
+      if (failedCases && failedCases[0]) {
+        linkedCaseId = failedCases[0].id;
+      }
+
+      const defectTitle = classified.defectTitle || 'Defect reported via Specy AI Agent';
+      const defectPayload = {
+        project_id: projectId,
+        test_case_id: linkedCaseId,
+        user_id: primaryOwnerId,
+        title: defectTitle,
+        description: `Logged autonomously by Specy AI Agent from user prompt: "${message}"${linkedCaseId ? `\n\nLinked Failed Test Case: ${failedCases![0].title}` : ''}`,
+        severity: dbSeverity,
+        status: 'Open',
+        created_at: new Date().toISOString(),
+      };
+
+      const { data: createdDefect, error: defErr } = await supabase
+        .from('defects')
+        .insert(defectPayload)
+        .select()
+        .single();
+
+      let finalDefect = createdDefect;
+      if (defErr || !finalDefect) {
+        finalDefect = { id: `defect-${Date.now()}`, ...defectPayload };
+        const existing = readJsonArrayFallback('defects.json');
+        writeJsonArrayFallback('defects.json', [finalDefect, ...existing]);
+      }
+
+      return sendFinal({
+        reply: `### 🐛 Defect Logged Autonomously\n\nI have created and filed a new defect in **${targetProject.name}**:\n\n- **Defect ID:** \`${finalDefect.id}\`\n- **Title:** **${finalDefect.title}**\n- **Severity:** \`${finalDefect.severity}\`\n- **Status:** \`${finalDefect.status}\`${linkedCaseId ? `\n- **Auto-linked Failed Test Case:** ${failedCases![0].title}` : ''}\n\n👉 **[Open Defect Tracker](/app/defects)**`,
+        agent: 'Specy',
+        mode: 'defect_creation',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('defect_creation', targetProject.name),
+        sources: [
+          {
+            id: finalDefect.id,
+            title: finalDefect.title,
+            source_type: 'defect',
+            similarity: 1.0,
+            project_id: projectId,
+          },
+        ],
+        model_used: 'specy-autonomous-action',
+        project_id: projectId,
+      });
+    }
+
+    // =========================================================================
+    // INTENT 0C: Autonomous AI Test Review & Optimization
+    // =========================================================================
+    if (classified.intent === 'ai_review') {
+      startStreamIfWanted();
+      if (!projectId || !targetProject) {
+        return sendFinal({
+          reply: 'Please select a project first before running an AI Test Review.',
+          agent: 'Specy',
+          mode: 'ai_review',
+          sources: [],
+        });
+      }
+
+      sendProgress({ type: 'progress', message: `Loading test cases and requirements for ${targetProject.name}…` });
+      const [{ data: tcData }, { data: reqData }] = await Promise.all([
+        supabase.from('test_cases').select('*').eq('project_id', projectId).eq('user_id', primaryOwnerId),
+        supabase.from('requirements').select('*').eq('project_id', projectId).eq('user_id', primaryOwnerId),
+      ]);
+
+      const testCasesList = tcData || [];
+      const reqsList = reqData || [];
+      if (testCasesList.length === 0 && reqsList.length === 0) {
+        return sendFinal({
+          reply: `**${targetProject.name}** does not have any requirements or test cases yet. Ask me *"Generate test cases for ${targetProject.name}"* first and I’ll synthesize a full suite.`,
+          agent: 'Specy',
+          mode: 'ai_review',
+          sources: [],
+          project_id: projectId,
+        });
+      }
+
+      sendProgress({ type: 'progress', message: `Auditing ${testCasesList.length} test case(s) for duplicates, quality issues & missing coverage…` });
+      const review = await reviewAndOptimizeTestCases({
+        projectName: targetProject.name,
+        requirements: reqsList,
+        testCases: testCasesList,
+      });
+
+      const reviewPayload = {
+        user_id: primaryOwnerId,
+        project_id: projectId,
+        quality_score: review.quality_score,
+        summary: review.summary,
+        duplicates: review.duplicates,
+        quality_issues: review.quality_issues,
+        missing_scenarios: review.missing_scenarios,
+        improvements: review.improvements,
+        reviewed_count: testCasesList.length,
+        created_at: new Date().toISOString(),
+      };
+
+      const { data: savedReview, error: saveRevErr } = await supabase
+        .from('ai_reviews')
+        .insert(reviewPayload)
+        .select()
+        .single();
+
+      if (saveRevErr || !savedReview) {
+        const fallbackRev = { id: `rev-${Date.now()}`, ...reviewPayload };
+        writeJsonArrayFallback('ai_reviews.json', [fallbackRev, ...readJsonArrayFallback('ai_reviews.json')]);
+      }
+
+      const dupSection = review.duplicates.length > 0
+        ? review.duplicates.slice(0, 5).map((d) => `- **${d.duplicate_title}** overlaps **${d.primary_title}** (${d.similarity}%): ${d.reason}`).join('\n')
+        : '- No redundant duplicate test cases detected.';
+
+      const missingSection = review.missing_scenarios.slice(0, 5)
+        .map((m) => `- **[${m.priority} · ${m.type.toUpperCase()}] ${m.title}** (*${m.module}*): ${m.reason}`)
+        .join('\n');
+
+      const improveSection = review.improvements.slice(0, 4)
+        .map((imp) => `- **${imp.current_title}** → *${imp.suggested_title}*: ${imp.rationale}`)
+        .join('\n');
+
+      return sendFinal({
+        reply: `### ✨ AI Test Review & Optimization: ${targetProject.name}
+
+**Suite Quality Score:** **${review.quality_score}/100** *(Analyzed ${testCasesList.length} test cases against ${reqsList.length} requirements)*
+
+${review.summary}
+
+#### 🔁 Duplicate Detection (${review.duplicates.length})
+${dupSection}
+
+#### 🧩 Missing Coverage & Edge Scenarios (${review.missing_scenarios.length})
+${missingSection || '- No critical coverage gaps identified.'}
+
+#### 🛠️ Top Optimization Suggestions (${review.improvements.length})
+${improveSection || '- Existing cases are clearly structured.'}
+
+👉 **[Open AI Test Review to 1-Click Apply Improvements](/app/ai-review)**`,
+        agent: 'Specy',
+        mode: 'ai_review',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('ai_review', targetProject.name),
+        sources: testCasesList.slice(0, 5).map((tc: any) => ({
+          id: tc.id,
+          title: tc.title,
+          source_type: 'test_case',
+          similarity: 1.0,
+          project_id: projectId,
+        })),
+        model_used: 'gemini:ai-review',
+        project_id: projectId,
+      });
+    }
+
+    // =========================================================================
+    // INTENT 0D: Autonomous BDD Gherkin Generation
+    // =========================================================================
+    if (classified.intent === 'bdd_generation') {
+      startStreamIfWanted();
+      if (!projectId || !targetProject) {
+        return sendFinal({
+          reply: 'Please select a project first before generating BDD scenarios.',
+          agent: 'Specy',
+          mode: 'bdd_generation',
+          sources: [],
+        });
+      }
+
+      sendProgress({ type: 'progress', message: `Reading requirements and source context for ${targetProject.name}…` });
+      const { data: reqs } = await supabase
+        .from('requirements')
+        .select('*')
+        .eq('project_id', projectId);
+
+      const kw = classified.filterKeyword?.toLowerCase();
+      const filteredReqs = kw && Array.isArray(reqs)
+        ? reqs.filter((r: any) => `${r.title} ${r.description}`.toLowerCase().includes(kw))
+        : (reqs || []);
+      const reqsToUse = filteredReqs.length > 0 ? filteredReqs : (reqs || []);
+
+      let codeContext = '';
+      if (targetProject.repo_url) {
+        const parsed = GitHubService.parseUrl(targetProject.repo_url);
+        if (parsed) {
+          codeContext = await GitHubService.getProjectContext(parsed.owner, parsed.repo).catch(() => '');
+        }
+      }
+
+      sendProgress({ type: 'progress', message: 'Synthesizing Gherkin BDD scenarios with Gemini…' });
+      const bdd = await generateBDDScenarios(reqsToUse, targetProject, codeContext);
+
+      const savedScenarios: any[] = [];
+      for (const sc of bdd.scenarios) {
+        const givenMatch = sc.gherkin.match(/^\s*Given\s+(.+)$/im);
+        const whenMatch = sc.gherkin.match(/^\s*When\s+(.+)$/im);
+        const thenMatch = sc.gherkin.match(/^\s*Then\s+(.+)$/im);
+        const row = {
+          project_id: projectId,
+          user_id: primaryOwnerId,
+          feature: bdd.feature || targetProject.name,
+          title: sc.title,
+          gherkin: sc.gherkin,
+          given_step: givenMatch?.[1]?.trim() || '',
+          when_step: whenMatch?.[1]?.trim() || '',
+          then_step: thenMatch?.[1]?.trim() || '',
+          priority: 'High',
+          status: 'Pending',
+          approval_status: 'Draft',
+          created_at: new Date().toISOString(),
+        };
+
+        const { data: dbRow, error: dbErr } = await supabase
+          .from('bdd_scenarios')
+          .insert(row)
+          .select()
+          .single();
+
+        if (!dbErr && dbRow) {
+          savedScenarios.push(dbRow);
+        } else {
+          const fallbackRow = {
+            id: crypto.randomUUID(),
+            ...row,
+            given: row.given_step,
+            when: row.when_step,
+            then: row.then_step,
+          };
+          const existing = readJsonArrayFallback('bdd_scenarios.json');
+          writeJsonArrayFallback('bdd_scenarios.json', [fallbackRow, ...existing]);
+          savedScenarios.push(fallbackRow);
+        }
+      }
+
+      const gherkinPreview = bdd.scenarios
+        .slice(0, 3)
+        .map((sc) => `\`\`\`gherkin\n${sc.gherkin.trim()}\n\`\`\``)
+        .join('\n\n');
+
+      return sendFinal({
+        reply: `### 🥒 BDD Gherkin Scenarios Generated\n\nGenerated and saved **${savedScenarios.length} BDD scenarios** under feature **${bdd.feature}** for **${targetProject.name}**:\n\n${gherkinPreview}\n${savedScenarios.length > 3 ? `\n*... and ${savedScenarios.length - 3} more scenarios saved to your BDD repository.*\n` : ''}\n👉 **[Review & Approve in BDD Scenarios Repository](/app/bdd-scenarios)**`,
+        agent: 'Specy',
+        mode: 'bdd_generation',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('bdd_generation', targetProject.name),
+        sources: savedScenarios.slice(0, 5).map((s) => ({
+          id: s.id,
+          title: s.title,
+          source_type: 'bdd_scenario',
+          similarity: 1.0,
+          project_id: projectId,
+        })),
+        model_used: 'gemini:bdd-generator',
+        project_id: projectId,
+      });
+    }
+
+    // =========================================================================
+    // INTENT 0E: Autonomous Test Plan Creation
+    // =========================================================================
+    if (classified.intent === 'test_plan_creation') {
+      startStreamIfWanted();
+      if (!projectId || !targetProject) {
+        return sendFinal({
+          reply: 'Please select a project first before creating a test plan.',
+          agent: 'Specy',
+          mode: 'test_plan_creation',
+          sources: [],
+        });
+      }
+
+      sendProgress({ type: 'progress', message: `Grouping test cases & release milestones for ${targetProject.name}…` });
+      const [{ data: projectCases }, { data: projectReleases }] = await Promise.all([
+        supabase.from('test_cases').select('id, title, status').eq('project_id', projectId).eq('user_id', primaryOwnerId),
+        supabase.from('releases').select('id, version, title').eq('project_id', projectId).order('created_at', { ascending: false }).limit(1),
+      ]);
+
+      const casesList = projectCases || [];
+      const testCaseIds = casesList.map((c: any) => c.id);
+      const passedCount = casesList.filter((c: any) => c.status === 'Passed').length;
+      const failedCount = casesList.filter((c: any) => c.status === 'Failed').length;
+      const untestedCount = Math.max(0, casesList.length - passedCount - failedCount);
+      const latestRelease = projectReleases?.[0] || null;
+
+      const planPayload = {
+        project_id: projectId,
+        name: classified.planName || `${classified.planSprint || 'Sprint 1'} QA Test Plan`,
+        sprint: classified.planSprint || 'Sprint 1',
+        start_date: new Date().toISOString().split('T')[0],
+        end_date: new Date(Date.now() + 14 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+        status: 'Planned',
+        total_cases: testCaseIds.length,
+        passed: passedCount,
+        failed: failedCount,
+        untested: untestedCount,
+        user_id: primaryOwnerId,
+        created_at: new Date().toISOString(),
+      };
+
+      const { data: createdPlan, error: planErr } = await supabase
+        .from('test_plans')
+        .insert(planPayload)
+        .select()
+        .single();
+
+      let finalPlan = createdPlan;
+      if (planErr || !finalPlan) {
+        finalPlan = {
+          id: `tp-${Date.now()}`,
+          ...planPayload,
+          test_case_ids: testCaseIds,
+          release_id: latestRelease?.id || null,
+        };
+        writeJsonArrayFallback('test_plans.json', [finalPlan, ...readJsonArrayFallback('test_plans.json')]);
+      }
+
+      savePlanMetaEntry(finalPlan.id, testCaseIds, latestRelease?.id || null);
+
+      return sendFinal({
+        reply: `### 📋 Test Plan Created Autonomously
+
+I created a new structured QA test plan for **${targetProject.name}**:
+
+- **Plan Name:** **${finalPlan.name}**
+- **Sprint / Window:** \`${finalPlan.sprint}\` (${planPayload.start_date} → ${planPayload.end_date})
+- **Grouped Test Cases:** **${testCaseIds.length}** (${passedCount} Passed, ${failedCount} Failed, ${untestedCount} Pending)
+${latestRelease ? `- **Linked Release Milestone:** **${latestRelease.version}** — ${latestRelease.title}` : '- **Linked Release Milestone:** None configured yet'}
+
+👉 **[Open Test Plans Manager](/app/test-plans)**`,
+        agent: 'Specy',
+        mode: 'test_plan_creation',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('test_plan_creation', targetProject.name),
+        sources: [
+          {
+            id: finalPlan.id,
+            title: finalPlan.name,
+            source_type: 'test_plan',
+            similarity: 1.0,
+            project_id: projectId,
+          },
+        ],
+        model_used: 'specy-autonomous-action',
+        project_id: projectId,
+      });
+    }
 
     // =========================================================================
     // INTENT 1: Audit & Evidence Inspection (Strictly Read-Only, No Execution)
@@ -713,7 +1413,7 @@ ${runsList}
       if (qaTools.rag_grounding !== false) {
         sendProgress({ type: 'progress', message: 'Connecting failures to matching requirements and existing defects…' });
         try {
-          await ensureWorkspaceRAGFresh({ ownerIds, projectId });
+          await refreshWorkspaceRAGForChat({ ownerIds, projectId });
           const retrievalQuery = failures.slice(0, 6).map((failure) => `${failure.title} ${failure.module} ${failure.error}`).join('\n');
           ragEvidence = await retrieveEvidence({ query: retrievalQuery || message, ownerIds, projectId, minSimilarity: 0.5, limit: 8 });
         } catch (ragError) {
@@ -764,6 +1464,7 @@ ${runsList}
         reply: `## QA Investigation: ${targetProject.name}\n\n${analysis}\n\n[Open run evidence](/app/executed-tests?runId=${failureRun.id})`,
         agent: 'Specy',
         mode: 'defect_investigation',
+        suggested_actions: buildSuggestedActions('defect_investigation', targetProject.name),
         model_used: `specy-investigator:${investigationModel}`,
         sources: relatedSources,
         project_id: projectId,
@@ -848,8 +1549,9 @@ Would you like me to review the existing requirements or generate test scenarios
     // INTENT 5: Requirement Creation
     // =========================================================================
     if (classified.intent === 'requirement_creation') {
+      startStreamIfWanted();
       if (!projectId || !targetProject) {
-        return res.json({
+        return sendFinal({
           reply: 'Please select a project before creating a requirement.',
           agent: 'Specy',
           mode: 'requirement_creation',
@@ -877,7 +1579,7 @@ Would you like me to review the existing requirements or generate test scenarios
         return res.status(500).json({ error: `Failed to create requirement: ${reqErr.message}` });
       }
 
-      return res.json({
+      return sendFinal({
         reply: `### ✅ Requirement Created Successfully
 
 I have created a new specification requirement for **${targetProject.name}**:
@@ -891,6 +1593,8 @@ I have created a new specification requirement for **${targetProject.name}**:
 You can now ask me: *"Generate test cases for ${newReq.title}"* to automatically synthesize positive, negative, and edge test scenarios.`,
         agent: 'Specy',
         mode: 'requirement_creation',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('requirement_creation', targetProject.name),
         sources: [
           {
             id: newReq.id,
@@ -908,8 +1612,9 @@ You can now ask me: *"Generate test cases for ${newReq.title}"* to automatically
     // INTENT 6: Test Case Generation
     // =========================================================================
     if (classified.intent === 'test_generation') {
+      startStreamIfWanted();
       if (!projectId || !targetProject) {
-        return res.json({
+        return sendFinal({
           reply: 'Please select a project first to generate test cases.',
           agent: 'Specy',
           mode: 'test_generation',
@@ -917,6 +1622,7 @@ You can now ask me: *"Generate test cases for ${newReq.title}"* to automatically
         });
       }
 
+      sendProgress({ type: 'progress', message: `Reading requirements & source code for ${targetProject.name}…` });
       // Fetch requirements
       const { data: requirements } = await supabase
         .from('requirements')
@@ -932,6 +1638,7 @@ You can now ask me: *"Generate test cases for ${newReq.title}"* to automatically
         }
       }
 
+      sendProgress({ type: 'progress', message: 'Generating automated test cases with Gemini AI…' });
       const cases = await generateTestCases(requirements || [], targetProject, codeContext);
 
       // Create Report entry
@@ -977,7 +1684,7 @@ You can now ask me: *"Generate test cases for ${newReq.title}"* to automatically
         .map((c: any, i: number) => `${i + 1}. **[${c.type.toUpperCase()}]** ${c.title} *(Priority: ${c.priority}, Module: ${c.module})*`)
         .join('\n');
 
-      return res.json({
+      return sendFinal({
         reply: `### ✨ Automated Test Cases Generated
 
 I have generated and saved **${inserted?.length || 0} automated test cases** for **${targetProject.name}** using Gemini AI:
@@ -987,9 +1694,11 @@ ${(inserted?.length || 0) > 8 ? `\n*... and ${(inserted?.length || 0) - 8} addit
 
 All test cases are currently marked **Pending** and ready for Playwright execution.
 
-👉 To execute them, ask: *"Run all pending test cases for ${targetProject.name}"*`,
+👉 To execute them, ask: *"Run all pending test cases for ${targetProject.name}"* · **[View Test Cases](/app/test-cases)**`,
         agent: 'Specy',
         mode: 'test_generation',
+        workspace_mutated: true,
+        suggested_actions: buildSuggestedActions('test_generation', targetProject.name),
         sources: (inserted || []).slice(0, 5).map((c: any) => ({
           id: c.id,
           title: c.title,
@@ -997,6 +1706,7 @@ All test cases are currently marked **Pending** and ready for Playwright executi
           similarity: 1.0,
           project_id: projectId,
         })),
+        model_used: 'gemini:test-generator',
         project_id: projectId,
       });
     }
@@ -1073,6 +1783,7 @@ All test cases are currently marked **Pending** and ready for Playwright executi
             type: 'complete',
             reply,
             execution_run: summary,
+            suggested_actions: buildSuggestedActions('test_execution', targetProject.name),
             sources: [
               {
                 id: summary.run_id,
@@ -1115,6 +1826,7 @@ All test cases are currently marked **Pending** and ready for Playwright executi
             agent: 'Specy',
             mode: 'test_execution',
             execution_run: summary,
+            suggested_actions: buildSuggestedActions('test_execution', targetProject.name),
             sources: [
               {
                 id: summary.run_id,
@@ -1144,6 +1856,7 @@ All test cases are currently marked **Pending** and ready for Playwright executi
     const readScopedRecords = async (
       table: string,
       allowedFields: string[],
+      filterByProject = true,
     ): Promise<Record<string, unknown>> => {
       try {
         let query = supabase
@@ -1153,12 +1866,12 @@ All test cases are currently marked **Pending** and ready for Playwright executi
           .order('created_at', { ascending: false })
           .limit(30);
 
-        if (projectId) {
+        if (projectId && filterByProject) {
           query = query.eq('project_id', projectId);
         }
 
         const { data, error } = await query;
-        if (error) return { unavailable: true };
+        if (error) return { unavailable: true, records: [] };
 
         const records = (data || []).map((record: Record<string, any>) => {
           const safeRecord: Record<string, unknown> = {};
@@ -1175,33 +1888,75 @@ All test cases are currently marked **Pending** and ready for Playwright executi
 
         return { records };
       } catch (err) {
-        return { unavailable: true };
+        return { unavailable: true, records: [] };
       }
     };
 
-    if (wantsProgressStream) {
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Connection', 'keep-alive');
-      res.flushHeaders?.();
-      progressStreamStarted = true;
-      sendProgress({ type: 'progress', message: 'Checking the selected project and its QA records…' });
-    }
+    const readBddRecords = async (): Promise<Record<string, unknown>> => {
+      try {
+        let query = supabase
+          .from('bdd_scenarios')
+          .select('*')
+          .in('user_id', ownerIds)
+          .order('created_at', { ascending: false })
+          .limit(30);
+        if (projectId) query = query.eq('project_id', projectId);
+        const { data, error } = await query;
+        if (!error && Array.isArray(data)) {
+          return {
+            records: data.map((s: any) => ({
+              id: s.id,
+              project_id: s.project_id,
+              feature: s.feature,
+              title: s.title,
+              gherkin: String(s.gherkin || '').slice(0, 400),
+              priority: s.priority,
+              status: s.status,
+              approval_status: s.approval_status,
+            })),
+          };
+        }
+      } catch {}
+      const fallback = readJsonArrayFallback('bdd_scenarios.json')
+        .filter((s) => ownerIds.includes(s.user_id) && (!projectId || s.project_id === projectId))
+        .slice(0, 30);
+      return { records: fallback };
+    };
 
-    const [testCasesSrc, defectsSrc, testPlansSrc, runsSrc, reqsSrc] = await Promise.all([
-        readScopedRecords('test_cases', ['id', 'project_id', 'title', 'module', 'steps', 'expected', 'type', 'priority', 'status', 'created_at']),
-        readScopedRecords('defects', ['id', 'project_id', 'test_case_id', 'title', 'description', 'severity', 'status', 'created_at']),
-        readScopedRecords('test_plans', ['id', 'project_id', 'name', 'sprint', 'start_date', 'end_date', 'status', 'total_cases', 'passed', 'failed', 'untested', 'created_at']),
-        readScopedRecords('execution_runs', ['id', 'project_id', 'name', 'environment', 'passed', 'failed', 'duration', 'created_at']),
-        readScopedRecords('requirements', ['id', 'project_id', 'title', 'description', 'priority', 'status', 'created_at']),
-      ]);
+    startStreamIfWanted();
+    sendProgress({ type: 'progress', message: 'Loading full workspace context & QA records…' });
+
+    const [
+      projectsSrc,
+      environmentsSrc,
+      releasesSrc,
+      testCasesSrc,
+      bddScenariosSrc,
+      defectsSrc,
+      testPlansSrc,
+      runsSrc,
+      reqsSrc,
+    ] = await Promise.all([
+      readScopedRecords('projects', ['id', 'name', 'repo_url', 'status', 'description'], false),
+      readScopedRecords('environments', ['id', 'project_id', 'name', 'type', 'url', 'status']),
+      readScopedRecords('releases', ['id', 'project_id', 'version', 'title', 'release_date', 'status', 'readiness_score']),
+      readScopedRecords('test_cases', ['id', 'project_id', 'title', 'module', 'steps', 'expected', 'type', 'priority', 'status', 'created_at']),
+      readBddRecords(),
+      readScopedRecords('defects', ['id', 'project_id', 'test_case_id', 'title', 'description', 'severity', 'status', 'created_at']),
+      readScopedRecords('test_plans', ['id', 'project_id', 'name', 'sprint', 'start_date', 'end_date', 'status', 'total_cases', 'passed', 'failed', 'untested', 'created_at']),
+      readScopedRecords('execution_runs', ['id', 'project_id', 'name', 'environment', 'passed', 'failed', 'duration', 'created_at']),
+      readScopedRecords('requirements', ['id', 'project_id', 'title', 'description', 'priority', 'status', 'created_at']),
+    ]);
 
     const workspaceContext: Record<string, unknown> = {
       project_filter: projectId || 'all_accessible_projects',
       project_name: targetProject?.name || 'All Projects',
-      mode: 'standard_chat',
+      projects: projectsSrc,
+      environments: environmentsSrc,
+      releases: releasesSrc,
       requirements: reqsSrc,
       test_cases: testCasesSrc,
+      bdd_scenarios: bddScenariosSrc,
       defects: defectsSrc,
       test_plans: testPlansSrc,
       execution_history: runsSrc,
@@ -1212,34 +1967,56 @@ All test cases are currently marked **Pending** and ready for Playwright executi
 
     if (qaTools.rag_grounding !== false) {
       try {
-        sendProgress({ type: 'progress', message: 'Searching relevant requirements, test cases, defects, and run history…' });
-        await ensureWorkspaceRAGFresh({ ownerIds, projectId });
+        sendProgress({ type: 'progress', message: 'Searching semantic RAG index across workspace artifacts…' });
+        await refreshWorkspaceRAGForChat({ ownerIds, projectId });
         const retrieval = await retrieveEvidence({
           query: message,
           ownerIds,
           projectId,
-          minSimilarity: 0.55,
+          minSimilarity: 0.5,
           limit: 6,
         });
         retrievedContext = retrieval.contextText;
         sources = retrieval.sources;
-        sendProgress({ type: 'progress', message: sources.length > 0 ? `Found ${sources.length} relevant workspace reference${sources.length === 1 ? '' : 's'}. Preparing an evidence-based answer…` : 'No close workspace references found. Preparing an answer from the available context…' });
       } catch (ragError) {
-        console.warn('[Specy RAG] Semantic retrieval unavailable:', ragError);
-        sendProgress({ type: 'progress', message: 'Workspace search is unavailable. Preparing an answer from the project records I could load…' });
+        console.warn('[Specy RAG] Vector retrieval unavailable, using hybrid lexical RAG:', ragError);
       }
+
+      if (sources.length === 0) {
+        const lexical = keywordRetrieveFallback(
+          message,
+          [
+            { source_type: 'requirement', rows: (reqsSrc.records as any[]) || [], titleKey: 'title', textKeys: ['description', 'priority', 'status'] },
+            { source_type: 'test_case', rows: (testCasesSrc.records as any[]) || [], titleKey: 'title', textKeys: ['module', 'steps', 'expected', 'status'] },
+            { source_type: 'bdd_scenario', rows: (bddScenariosSrc.records as any[]) || [], titleKey: 'title', textKeys: ['feature', 'gherkin', 'approval_status'] },
+            { source_type: 'defect', rows: (defectsSrc.records as any[]) || [], titleKey: 'title', textKeys: ['description', 'severity', 'status'] },
+            { source_type: 'test_plan', rows: (testPlansSrc.records as any[]) || [], titleKey: 'name', textKeys: ['sprint', 'status'] },
+            { source_type: 'execution_run', rows: (runsSrc.records as any[]) || [], titleKey: 'name', textKeys: ['environment', 'duration'] },
+          ],
+          6,
+        );
+        retrievedContext = lexical.contextText;
+        sources = lexical.sources;
+      }
+
+      sendProgress({
+        type: 'progress',
+        message: sources.length > 0
+          ? `Grounded with ${sources.length} workspace reference${sources.length === 1 ? '' : 's'}. Synthesizing answer…`
+          : 'Synthesizing answer from workspace context…',
+      });
     } else {
-      sendProgress({ type: 'progress', message: 'Using project records without semantic search…' });
+      sendProgress({ type: 'progress', message: 'Synthesizing answer from workspace records…' });
     }
 
     let reply: string;
     let modelUsed: string | null = null;
     try {
-      sendProgress({ type: 'progress', message: 'Drafting a concise answer…' });
       const answer = await generateSpecyResponse({
         message,
         workspaceContext: compactPayload(workspaceContext),
         retrievedContext,
+        history: chatHistory,
       });
       reply = answer.reply;
       modelUsed = `gemini:${answer.model}`;
@@ -1253,19 +2030,15 @@ All test cases are currently marked **Pending** and ready for Playwright executi
       return res.status(503).json({ error: errorMessage, sources, project_id: projectId });
     }
 
-    const result = {
+    return sendFinal({
       reply,
       agent: 'Specy',
       mode: 'standard_chat',
+      suggested_actions: buildSuggestedActions('standard_chat', targetProject?.name),
       sources,
       model_used: modelUsed,
       project_id: projectId,
-    };
-    if (progressStreamStarted) {
-      sendProgress({ type: 'complete', ...result });
-      return res.end();
-    }
-    return res.json(result);
+    });
   } catch (error: any) {
     console.error('Specy chat error:', error);
     if (progressStreamStarted) {

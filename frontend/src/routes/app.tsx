@@ -2,7 +2,7 @@ import { createFileRoute, Outlet, Link, useNavigate, useRouterState, redirect } 
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
-  LayoutDashboard, FolderGit2, ListChecks, FlaskConical, FileBarChart, Settings, Search, LogOut, ChevronRight, Bug, Activity, PlugZap, UsersRound, MessageSquare, Video, CreditCard, Inbox, Layers, Server, History, Bell, Milestone, TrendingUp, GitCompare, ArrowDownUp, DownloadCloud, FileCode2, LifeBuoy, Wand2, GitPullRequest, ClipboardCheck
+  LayoutDashboard, FolderGit2, ListChecks, FlaskConical, FileBarChart, Settings, Search, LogOut, ChevronRight, Bug, Activity, PlugZap, UsersRound, MessageSquare, Video, CreditCard, Inbox, Layers, Server, History, Bell, Milestone, TrendingUp, GitCompare, ArrowDownUp, DownloadCloud, FileCode2, LifeBuoy, Wand2, GitPullRequest, ClipboardCheck, BookOpen, Sparkles
 } from "lucide-react";
 import {
   Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarMenu, SidebarGroupLabel,
@@ -72,7 +72,7 @@ export const Route = createFileRoute("/app")({
   },
 });
 
-type NavItem = { to: string; label: string; icon: any; exact?: boolean; pro?: boolean; requiredFeature?: string };
+type NavItem = { to: string; label: string; icon: any; exact?: boolean; pro?: boolean; requiredFeature?: string; moduleBadge?: string };
 const nav: NavItem[] = [
   { to: "/app", label: "Dashboard", icon: LayoutDashboard, exact: true },
   { to: "/app/projects", label: "Projects", icon: FolderGit2 },
@@ -84,11 +84,12 @@ const nav: NavItem[] = [
   { to: "/app/environments", label: "Environments", icon: Server },
   { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck },
   { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon },
+  { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles },
+  { to: "/app/bdd-scenarios", label: "BDD Scenarios", icon: BookOpen },
   { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical },
   { to: "/app/runs", label: "Manual AI Runs", icon: Activity },
   { to: "/app/run-comparison", label: "Run Comparison", icon: GitCompare },
   { to: "/app/defects", label: "Defects", icon: Bug },
-  { to: "/app/self-healing", label: "AI Self-Healing", icon: Wand2 },
   { to: "/app/trends", label: "Trends", icon: TrendingUp },
   { to: "/app/coverage", label: "Coverage", icon: ListChecks },
   { to: "/app/reports", label: "Reports", icon: FileBarChart },
@@ -115,8 +116,8 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     title: "Test Planning",
     items: [
       { to: "/app/requirements", label: "Requirements", icon: ListChecks },
-      { to: "/app/test-plans", label: "Test Plans", icon: Layers },
-      { to: "/app/releases", label: "Releases", icon: Milestone },
+      { to: "/app/test-plans", label: "Test Plans", icon: Layers, moduleBadge: "3" },
+      { to: "/app/releases", label: "Releases", icon: Milestone, moduleBadge: "3" },
       { to: "/app/environments", label: "Environments", icon: Server },
     ]
   },
@@ -124,13 +125,14 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     title: "Execution & AI",
     items: [
       { to: "/app/specy", label: "Specy AI Agent", icon: GrayAgent },
-      { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck },
-      { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon, pro: true, requiredFeature: "aiTestGenerator" },
-      { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical },
+      { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck, moduleBadge: "4" },
+      { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon, pro: true, requiredFeature: "aiTestGenerator", moduleBadge: "1" },
+      { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles, moduleBadge: "5" },
+      { to: "/app/bdd-scenarios", label: "BDD Scenarios", icon: BookOpen, moduleBadge: "2" },
+      { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical, moduleBadge: "2" },
       { to: "/app/runs", label: "Manual AI Runs", icon: Activity },
       { to: "/app/run-comparison", label: "Run Comparison", icon: GitCompare, pro: true, requiredFeature: "runComparison" },
-      { to: "/app/defects", label: "Defects", icon: Bug },
-      { to: "/app/self-healing", label: "AI Self-Healing", icon: Wand2, pro: true, requiredFeature: "aiTestGenerator" },
+      { to: "/app/defects", label: "Defects", icon: Bug, moduleBadge: "6" },
     ]
   },
   {
@@ -340,16 +342,18 @@ function AppLayout() {
           toast.success(toastTitle, { description: text });
         }
       })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity' }, (payload: any) => {
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'activity_logs' }, (payload: any) => {
         if (payload?.new?.user_id && payload.new.user_id !== user.id && payload.new.user_id !== workspaceId) {
           return;
         }
         fetchData();
-        if (payload.new?.action) {
-          toast.info(payload.new.category ? `${payload.new.category} Update` : "Workspace Activity", {
-            description: payload.new.action
-          });
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'team_members' }, (payload: any) => {
+        const row = payload?.new || payload?.old;
+        if (row?.owner_id && row.owner_id !== user.id && row.owner_id !== workspaceId && row.member_id !== user.id) {
+          return;
         }
+        fetchData();
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, (payload: any) => {
         if (payload.new?.workspace_owner_id && payload.new.workspace_owner_id !== workspaceId) {
@@ -522,6 +526,11 @@ function AppLayout() {
                               {n.to === "/app/specy" && (
                                 <span className="ml-auto text-[9px] font-semibold px-1.5 py-0.5 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30 group-data-[state=collapsed]:hidden select-none">
                                   Agent
+                                </span>
+                              )}
+                              {n.moduleBadge && (
+                                <span className="ml-auto text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-md bg-primary/15 text-primary border border-primary/30 group-data-[state=collapsed]:hidden select-none">
+                                  {n.moduleBadge}
                                 </span>
                               )}
                             </Link>

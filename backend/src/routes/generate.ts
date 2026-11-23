@@ -1,7 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { authenticate } from '../middleware/auth';
-import { generateTestCases } from '../services/gemini';
+import { generateTestCases, generateBDDScenarios } from '../services/gemini';
 import { GitHubService } from '../services/github';
 import { z } from 'zod';
 import { getAccessibleOwnerIds } from '../lib/access';
@@ -41,11 +41,12 @@ export const normalizeTestPriority = (rawPriority: any): 'Low' | 'Medium' | 'Hig
 const generateSchema = z.object({
   project_id: z.string().uuid(),
   requirement_id: z.string().uuid().optional(),
+  preview: z.boolean().optional(),
 });
 
 router.post('/', authenticate, async (req: Request, res: Response) => {
   try {
-    const { project_id: projectId, requirement_id: requirementId } = generateSchema.parse(req.body);
+    const { project_id: projectId, requirement_id: requirementId, preview } = generateSchema.parse(req.body);
     const isMaster = (req as any).isMaster;
     const ownerIds = isMaster ? [] : await getAccessibleOwnerIds(req.user!.id);
 
@@ -88,14 +89,52 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
 
     // 5. Call Gemini with whatever context we have
     const cases = await generateTestCases(requirements || [], project, codeContext);
+    const targetReq = (requirementId && requirements) ? requirements.find(r => r.id === requirementId) : null;
+
+    // Normalize generated cases
+    const normalizedCases = cases.map((c: any, idx: number) => {
+      const type = normalizeTestType(c.type, c.title, c.expected);
+      const priority = normalizeTestPriority(c.priority);
+      const moduleName = targetReq ? targetReq.title : (c.module || 'General');
+      const stepsStr = Array.isArray(c.steps) ? c.steps.join('\n') : (c.steps || '');
+
+      return {
+        temp_id: `gen-${Date.now()}-${idx}`,
+        project_id: projectId,
+        module: moduleName,
+        title: c.title || 'Untitled Test Scenario',
+        steps: stepsStr,
+        expected: c.expected || 'Assert expected result',
+        type,
+        priority,
+        status: 'Pending',
+        gherkin: typeof c.gherkin === 'string' ? c.gherkin : undefined,
+      };
+    });
+
+    // If preview mode is requested (used by AI Test Generator for Review & Refinement before saving),
+    // return normalized cases without inserting duplicates into test_cases yet.
+    if (preview) {
+      await supabase.from('projects').update({
+        status: 'Completed',
+        last_analyzed: new Date().toISOString()
+      }).eq('id', projectId);
+
+      return res.json({
+        message: 'Preview generated',
+        count: normalizedCases.length,
+        cases: normalizedCases,
+        github_context_fetched: !!codeContext,
+        repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+      });
+    }
 
     // 6. Create a Report entry
-    const targetReq = (requirementId && requirements) ? requirements.find(r => r.id === requirementId) : null;
     const { data: report, error: repError } = await supabase.from('reports').insert({
       project_id: projectId,
       project_name: project.name,
       user_id: ownerId,
-      test_case_count: cases.length,
+      test_case_count: normalizedCases.length,
       coverage: Math.floor(Math.random() * (95 - 75 + 1)) + 75,
       generated_at: new Date().toISOString(),
       requirement_name: targetReq ? targetReq.title : 'All Modules'
@@ -104,26 +143,23 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
     if (repError) throw repError;
 
     // 7. Save generated test cases with strict validation & sanitization
-    const testCasesToInsert = cases.map((c: any) => {
-      const type = normalizeTestType(c.type, c.title, c.expected);
-      const priority = normalizeTestPriority(c.priority);
-      const moduleName = targetReq ? targetReq.title : (c.module || 'General');
+    const testCasesToInsert = normalizedCases.map((c: any) => ({
+      project_id: projectId,
+      user_id: ownerId,
+      report_id: report.id,
+      module: c.module,
+      title: c.title,
+      steps: c.steps,
+      expected: c.expected,
+      type: c.type,
+      priority: c.priority,
+      status: 'Pending',
+    }));
 
-      return {
-        project_id: projectId,
-        user_id: ownerId,
-        report_id: report.id,
-        module: moduleName,
-        title: c.title || 'Untitled Test Scenario',
-        steps: Array.isArray(c.steps) ? c.steps.join('\n') : (c.steps || ''),
-        expected: c.expected || 'Assert expected result',
-        type,
-        priority,
-        status: 'Pending',
-      };
-    });
-
-    const { error: iError } = await supabase.from('test_cases').insert(testCasesToInsert);
+    const { data: insertedCases, error: iError } = await supabase
+      .from('test_cases')
+      .insert(testCasesToInsert)
+      .select();
     if (iError) throw iError;
 
     // 8. Update status back to 'Completed'
@@ -149,7 +185,7 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
 
       const reqLabel = targetReq ? `requirement "${targetReq.title}"` : `workspace "${project.name}"`;
       const notifMsg = JSON.stringify({
-        text: `${actorName} generated ${cases.length} automated test scenarios using Gemini AI for ${reqLabel}.`,
+        text: `${actorName} generated ${normalizedCases.length} automated test scenarios using Gemini AI for ${reqLabel}.`,
         actor_name: actorName,
         actor_avatar: actorAvatar,
         actor_email: req.user?.email || '',
@@ -169,17 +205,79 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
       console.error('Failed to create generation notification:', notifErr);
     }
 
-    res.json({ message: 'Success', count: cases.length });
+    res.json({
+      message: 'Success',
+      count: normalizedCases.length,
+      cases: insertedCases || normalizedCases,
+      github_context_fetched: !!codeContext,
+      repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+    });
 
-    // 10. Slack Notification (Background)
-    if (project.slack_webhook_url) {
-      SlackService.notifyTestGenerated(project.slack_webhook_url, project.name, cases.length).catch(err => console.error('Slack Notify Error:', err));
-    }
+  // 10. Slack Notification (Background)
+  if (project.slack_webhook_url) {
+    SlackService.notifyTestGenerated(project.slack_webhook_url, project.name, cases.length).catch(err => console.error('Slack Notify Error:', err));
+  }
 
   } catch (err: any) {
     console.error("AI Generation Route Error:", err);
     if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors });
     res.status(500).json({ error: err?.message || 'Failed to generate test cases.' });
+  }
+});
+
+// POST /api/generate/bdd — returns BDD gherkin scenarios without saving to DB
+router.post('/bdd', authenticate, async (req: Request, res: Response) => {
+  try {
+    const { project_id: projectId, requirement_id: requirementId } = generateSchema.parse(req.body);
+    const isMaster = (req as any).isMaster;
+    const ownerIds = isMaster ? [] : await getAccessibleOwnerIds(req.user!.id);
+
+    // Fetch Project
+    let projectQuery = supabase.from('projects').select('*').eq('id', projectId);
+    if (!isMaster) {
+      projectQuery = projectQuery.in('user_id', ownerIds);
+    }
+    const { data: project, error: pError } = await projectQuery.single();
+    if (pError || !project) return res.status(404).json({ error: 'Project not found' });
+
+    const ownerId = project.user_id;
+
+    // Fetch Requirements
+    let query = supabase
+      .from('requirements')
+      .select('*')
+      .eq('project_id', projectId)
+      .eq('user_id', ownerId);
+
+    if (requirementId) {
+      query = query.eq('id', requirementId);
+    }
+
+    const { data: requirements, error: rError } = await query;
+    if (rError) return res.status(500).json({ error: rError.message });
+
+    // Fetch GitHub Context
+    let codeContext = '';
+    const repoInfo = GitHubService.parseUrl(project.repo_url);
+    if (repoInfo) {
+      codeContext = await GitHubService.getProjectContext(repoInfo.owner, repoInfo.repo);
+    }
+
+    // Generate BDD scenarios (not saved to DB)
+    const bddResult = await generateBDDScenarios(requirements || [], project, codeContext);
+
+    res.json({
+      feature: bddResult.feature,
+      scenarios: bddResult.scenarios,
+      github_context_fetched: !!codeContext,
+      repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+      requirement_count: (requirements || []).length,
+    });
+
+  } catch (err: any) {
+    console.error("BDD Generation Route Error:", err);
+    if (err instanceof z.ZodError) return res.status(400).json({ error: err.errors });
+    res.status(500).json({ error: err?.message || 'Failed to generate BDD scenarios.' });
   }
 });
 

@@ -358,15 +358,14 @@ function ChatPage() {
 
   const sendMessage = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newMessage.trim() && !audioDraft) return;
-
-    let content = newMessage.trim();
-    if (audioDraft) {
-      content = `[VOICE_NOTE]:${audioDraft}`;
+    if (audioBlobDraft) {
+      await sendVoiceDraft();
+      return;
     }
+    if (!newMessage.trim()) return;
 
+    const content = newMessage.trim();
     setNewMessage(""); // optimistic clear
-    setAudioDraft(null);
 
     try {
       await api.post('/messages', { content });
@@ -474,6 +473,24 @@ function ChatPage() {
                         >
                           {msg.content.startsWith('[VOICE_NOTE]:') ? (
                             <VoiceMessage src={msg.content.replace('[VOICE_NOTE]:', '')} isMe={isMe} />
+                          ) : msg.content.startsWith('[VIDEO_CALL_INVITE]:') ? (
+                            <div className="flex flex-col gap-2 min-w-[200px]">
+                              <div className="flex items-center gap-2 font-semibold text-xs">
+                                <Video className="h-4 w-4 shrink-0" />
+                                <span>{msg.content.replace('[VIDEO_CALL_INVITE]:', '').trim() || 'Started a live QA video call'}</span>
+                              </div>
+                              <Link
+                                to="/app/video-call"
+                                className={`inline-flex items-center justify-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
+                                  isMe
+                                    ? 'bg-black/20 hover:bg-black/30 text-white'
+                                    : 'bg-primary text-primary-foreground hover:opacity-90'
+                                }`}
+                              >
+                                <Video className="h-3.5 w-3.5" />
+                                Join Video Call
+                              </Link>
+                            </div>
                           ) : (
                             msg.content
                           )}

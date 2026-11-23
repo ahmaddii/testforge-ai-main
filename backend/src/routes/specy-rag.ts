@@ -1,12 +1,52 @@
 import { Router, Request, Response } from 'express';
 import { authenticate } from '../middleware/auth';
 import { getAccessibleOwnerIds, getProjectWithAccess } from '../lib/access';
+import { supabase } from '../lib/supabase';
 import {
   syncWorkspaceRAG,
   retrieveEvidence,
+  embedTexts,
 } from '../services/specy-rag';
 
 const router = Router();
+
+/** GET /api/specy-rag/health — verify the caller's embedding and vector path. */
+router.get('/health', authenticate, async (req: Request, res: Response) => {
+  const checks: Record<string, { ok: boolean; detail: string }> = {};
+  try {
+    const userId = req.user!.id;
+    const ownerIds = await getAccessibleOwnerIds(userId);
+    const startedAt = Date.now();
+    const [embedding] = await embedTexts(['Specy retrieval health check']);
+    checks.embedding = {
+      ok: Array.isArray(embedding) && embedding.length === 768,
+      detail: `Generated ${embedding?.length || 0}-dimension vector in ${Date.now() - startedAt} ms.`,
+    };
+
+    const { data, error } = await supabase.rpc('match_specy_chunks', {
+      query_embedding: JSON.stringify(embedding),
+      match_count: 1,
+      filter_owner_ids: ownerIds,
+      filter_project_id: null,
+    });
+    checks.vector_search = error
+      ? { ok: false, detail: error.message }
+      : { ok: true, detail: `Vector search RPC succeeded (${(data || []).length} result(s)).` };
+
+    const healthy = Object.values(checks).every((check) => check.ok);
+    return res.status(healthy ? 200 : 503).json({
+      healthy,
+      checks,
+      hint: healthy ? undefined : 'Check SPECY_AGENT_EMBED_URL and backend/setup_specy_rag.sql in Supabase.',
+    });
+  } catch (error: any) {
+    return res.status(503).json({
+      healthy: false,
+      checks: { ...checks, embedding: checks.embedding || { ok: false, detail: error?.message || 'Embedding check failed.' } },
+      hint: 'Ensure the embedding service is reachable from the backend and the Supabase vector migration has been applied.',
+    });
+  }
+});
 
 /**
  * POST /api/specy-rag/sync

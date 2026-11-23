@@ -1,12 +1,12 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
 import { VideoCall } from "@/components/VideoCall";
 import { useApp } from "@/lib/store";
 import { api } from "@/lib/api";
-import { Video, Users, Shield, Globe } from "lucide-react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Video, Shield, Globe, Bell, Copy, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useSidebar } from "@/components/ui/sidebar";
+import { toast } from "sonner";
 
 export const Route = createFileRoute("/app/video-call")({
   component: VideoCallPage,
@@ -15,23 +15,24 @@ export const Route = createFileRoute("/app/video-call")({
 
 function VideoCallPage() {
   const user = useApp((s) => s.user);
-  const { setOpen, open: isSidebarOpen } = useSidebar();
+  const { setOpen } = useSidebar();
   const [workspaceOwnerId, setWorkspaceOwnerId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [callEnded, setCallEnded] = useState(false);
+  const [notifying, setNotifying] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   useEffect(() => {
-    // Auto-collapse sidebar for immersive video experience
     setOpen(false);
 
     const fetchTeamInfo = async () => {
       try {
-        const team = await api.get('/team');
-        const owner = team?.find((m: any) => m.role === 'Owner')?.owner_id || user?.id;
+        const team = await api.get("/team");
+        const owner = team?.find((m: any) => m.role === "Owner")?.owner_id || user?.workspaceOwnerId || user?.id;
         setWorkspaceOwnerId(owner);
       } catch (err) {
         console.error("Failed to fetch team info", err);
-        setWorkspaceOwnerId(user?.id || 'public');
+        setWorkspaceOwnerId(user?.workspaceOwnerId || user?.id || "public");
       } finally {
         setLoading(false);
       }
@@ -39,15 +40,50 @@ function VideoCallPage() {
     fetchTeamInfo();
 
     return () => {
-      // Always open sidebar when leaving video call
       setOpen(true);
     };
-  }, [user?.id, setOpen]);
+  }, [user?.id, user?.workspaceOwnerId, setOpen]);
 
-  // Generate a stable room name for this workspace
   const roomName = workspaceOwnerId
-    ? `Speclane-Workspace-${workspaceOwnerId.replace(/[^a-zA-Z0-9]/g, '')}`
-    : 'Speclane-Public-Meeting';
+    ? `Speclane-Workspace-${workspaceOwnerId.replace(/[^a-zA-Z0-9]/g, "")}`
+    : "Speclane-Public-Meeting";
+
+  const copyCallLink = () => {
+    const link = `${window.location.origin}/app/video-call`;
+    navigator.clipboard.writeText(link);
+    setCopiedLink(true);
+    toast.success("Video room link copied");
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
+
+  const notifyTeamToJoin = async () => {
+    setNotifying(true);
+    const actorName = user?.name || user?.email?.split("@")[0] || "A teammate";
+    try {
+      await Promise.all([
+        api.post("/messages", {
+          content: `[VIDEO_CALL_INVITE]:${actorName} started a live QA video conference — join now`,
+        }),
+        api.post("/notifications", {
+          title: "Video Call Started",
+          message: `${actorName} started a workspace video conference. Open Video Call to join.`,
+          type: "info",
+          actor_name: actorName,
+          actor_avatar: user?.avatar || "",
+          actor_email: user?.email || "",
+        }),
+        api.post("/activity", {
+          action: `${actorName} started a team video call`,
+          category: "System",
+        }),
+      ]);
+      toast.success("Team notified via Chat & Workspace Notifications!");
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to notify team");
+    } finally {
+      setNotifying(false);
+    }
+  };
 
   return (
     <div className="flex flex-col gap-4 h-[calc(100vh-100px)]">
@@ -58,19 +94,39 @@ function VideoCallPage() {
             Video Conference
           </h1>
           <p className="text-slate-500 dark:text-white/50 text-xs mt-0.5">
-            End-to-end encrypted video calls for your QA team.
+            End-to-end encrypted shared workspace room: <span className="font-mono">{roomName}</span>
           </p>
         </div>
 
-        <div className="flex items-center gap-3 bg-white/50 dark:bg-white/5 border border-slate-200 dark:border-white/10 px-3 py-1.5 rounded-xl backdrop-blur-sm">
-          <div className="flex items-center gap-2 text-[10px] font-medium text-slate-600 dark:text-white/70">
-            <Shield className="h-3 w-3 text-green-500" />
-            Secure
-          </div>
-          <div className="h-3 w-px bg-slate-300 dark:bg-white/10" />
-          <div className="flex items-center gap-2 text-[10px] font-medium text-slate-600 dark:text-white/70">
-            <Globe className="h-3 w-3 text-blue-500" />
-            Jitsi Engine
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={copyCallLink}
+            className="h-8 rounded-xl text-xs border-slate-200 dark:border-white/10"
+          >
+            {copiedLink ? <Check className="h-3.5 w-3.5 mr-1.5 text-green-500" /> : <Copy className="h-3.5 w-3.5 mr-1.5" />}
+            {copiedLink ? "Copied" : "Copy Room Link"}
+          </Button>
+          <Button
+            size="sm"
+            onClick={notifyTeamToJoin}
+            disabled={notifying}
+            className="h-8 rounded-xl text-xs gradient-bg text-primary-foreground shadow-none"
+          >
+            <Bell className="h-3.5 w-3.5 mr-1.5" />
+            {notifying ? "Notifying..." : "Notify Team to Join"}
+          </Button>
+          <div className="hidden sm:flex items-center gap-3 bg-white/50 dark:bg-white/5 border border-slate-200 dark:border-white/10 px-3 py-1.5 rounded-xl backdrop-blur-sm">
+            <div className="flex items-center gap-1.5 text-[10px] font-medium text-slate-600 dark:text-white/70">
+              <Shield className="h-3 w-3 text-green-500" />
+              Secure
+            </div>
+            <div className="h-3 w-px bg-slate-300 dark:bg-white/10" />
+            <div className="flex items-center gap-1.5 text-[10px] font-medium text-slate-600 dark:text-white/70">
+              <Globe className="h-3 w-3 text-blue-500" />
+              Jitsi Engine
+            </div>
           </div>
         </div>
       </div>
@@ -91,7 +147,7 @@ function VideoCallPage() {
               className="rounded-full px-8 h-12 gradient-bg shadow-none hover:scale-105 transition-all gap-2"
             >
               <Video className="h-5 w-5" />
-              Create Meeting Again
+              Rejoin Shared Room
             </Button>
           </div>
         ) : !loading ? (

@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { supabase } from '../lib/supabase';
 import { authenticate } from '../middleware/auth';
 import { getAccessibleOwnerIds, getPrimaryOwnerId, getProjectWithAccess } from '../lib/access';
+import { getUserMetadata } from './notifications';
 import fs from 'fs';
 import path from 'path';
 
@@ -66,6 +67,40 @@ const saveFallbackLogs = (logs: any[]) => {
   }
 };
 
+const unpackActivity = async (item: any) => {
+  if (!item) return item;
+  let details = item.details || '';
+  let actorName = '';
+  let actorEmail = '';
+  let actorAvatar = '';
+
+  const actorMatch = typeof details === 'string' ? details.match(/<!--ACTOR:(.*?)-->/) : null;
+  if (actorMatch) {
+    try {
+      const parsed = JSON.parse(actorMatch[1]);
+      actorName = parsed.actor_name || '';
+      actorEmail = parsed.actor_email || '';
+      actorAvatar = parsed.actor_avatar || '';
+    } catch {}
+    details = details.replace(actorMatch[0], '').trim() || null;
+  }
+
+  if (!actorName && item.user_id) {
+    const meta = await getUserMetadata(item.user_id);
+    actorName = meta.name;
+    actorEmail = meta.email;
+    actorAvatar = meta.avatar;
+  }
+
+  return {
+    ...item,
+    details,
+    actor_name: actorName || 'Team Member',
+    actor_email: actorEmail || '',
+    actor_avatar: actorAvatar || '',
+  };
+};
+
 // GET /api/activity
 router.get('/', authenticate, async (req: Request, res: Response) => {
   const ownerIds = await getAccessibleOwnerIds(req.user!.id);
@@ -78,10 +113,10 @@ router.get('/', authenticate, async (req: Request, res: Response) => {
   if (error) {
     console.error('SQL Error in GET /activity (Supabase):', error);
     const fallback = getFallbackLogs();
-    return res.json(fallback);
+    return res.json(await Promise.all(fallback.map(unpackActivity)));
   }
 
-  res.json(data || []);
+  res.json(await Promise.all((data || []).map(unpackActivity)));
 });
 
 // POST /api/activity
@@ -99,10 +134,18 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
     }
   }
 
+  const actorMeta = await getUserMetadata(req.user!.id);
+  const packedActor = `<!--ACTOR:${JSON.stringify({
+    actor_name: actorMeta.name,
+    actor_email: actorMeta.email || req.user?.email || '',
+    actor_avatar: actorMeta.avatar || '',
+  })}-->`;
+  const rawDetails = req.body.details ? `${req.body.details}\n${packedActor}` : packedActor;
+
   const newLog = {
     action: req.body.action || 'Performed action',
     category: req.body.category || 'System',
-    details: req.body.details || null,
+    details: rawDetails,
     project_id: validProjectId,
     user_id: ownerId,
     ip_address: typeof ip === 'string' ? ip : ip?.[0] || '127.0.0.1',
@@ -120,10 +163,10 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
     const logs = getFallbackLogs();
     const created = { id: `act-${Date.now()}`, ...newLog };
     saveFallbackLogs([created, ...logs]);
-    return res.status(201).json(created);
+    return res.status(201).json(await unpackActivity(created));
   }
 
-  res.status(201).json(data);
+  res.status(201).json(await unpackActivity(data));
 });
 
 export default router;

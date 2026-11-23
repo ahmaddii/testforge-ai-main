@@ -74,7 +74,7 @@ function LoginPage() {
           name: data.user.user_metadata?.full_name || data.user.email?.split("@")[0],
           avatar: data.user.user_metadata?.avatar_url
         });
-        await fetchData();
+        void fetchData();
         toast.success("Welcome back!");
         navigate({ to: "/app" });
       }
