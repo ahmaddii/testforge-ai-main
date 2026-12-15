@@ -20,6 +20,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { exportCSV, exportPDF } from "@/lib/export";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { HighlightText } from "@/components/highlight-text";
 
 export const Route = createFileRoute("/app/test-cases")({
   component: TestCasesPage,
@@ -487,8 +488,8 @@ function TestCasesPage() {
             </Select>
 
             <Select value={filterApproval} onValueChange={setFilterApproval}>
-              <SelectTrigger className="w-32 h-10 bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-900 dark:text-white rounded-full text-xs">
-                <ShieldCheck className="h-3.5 w-3.5 mr-1 text-primary" />
+              <SelectTrigger className="w-36 h-10 bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10 text-slate-900 dark:text-white rounded-full text-xs">
+                <ShieldCheck className="h-3.5 w-3.5 mr-1 shrink-0 text-primary" />
                 <SelectValue placeholder="Approval" />
               </SelectTrigger>
               <SelectContent className="bg-white dark:bg-[#14120B] border border-slate-200 dark:border-white/10 text-slate-900 dark:text-white">
@@ -523,20 +524,20 @@ function TestCasesPage() {
       {/* ── Table View ── */}
       <div className="rounded-3xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#14120B] overflow-hidden shadow-none relative z-10">
         <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse min-w-[1100px]">
+          <table className="w-full text-left border-collapse min-w-[900px]">
             <thead>
               <tr className="border-b border-slate-200 dark:border-white/10 text-[10px] font-bold text-slate-400 dark:text-white/30 uppercase tracking-widest bg-slate-50/50 dark:bg-white/[0.02]">
-                <th className="py-4 pl-6 w-12">
+                <th className="py-3.5 pl-4 pr-2 w-10">
                   <Checkbox checked={selected.size === rows.length && rows.length > 0} onCheckedChange={(v) => toggleAll(!!v)} className="border-slate-300 dark:border-white/20 data-[state=checked]:bg-primary data-[state=checked]:border-primary" />
                 </th>
-                <th className="py-4 w-44 pr-4">Module</th>
-                <th className="py-4">Test Case</th>
-                <th className="py-4 w-52">Expected Outcome</th>
-                <th className="py-4 w-28 pr-4">Type</th>
-                <th className="py-4 w-32 pr-4">Priority</th>
-                <th className="py-4 w-32 pr-4">Status</th>
-                <th className="py-4 w-40">Approval</th>
-                <th className="py-4 pr-6 w-24 text-right">Actions</th>
+                <th className="py-3.5 w-36 pr-3">Module</th>
+                <th className="py-3.5 pr-3">Test Case</th>
+                <th className="py-3.5 w-44 pr-3">Expected</th>
+                <th className="py-3.5 w-24 pr-3">Type</th>
+                <th className="py-3.5 w-28 pr-3">Priority</th>
+                <th className="py-3.5 w-28 pr-3">Status</th>
+                <th className="py-3.5 w-36 pr-2">Approval</th>
+                <th className="py-3.5 pr-4 w-20 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-white/5">
@@ -555,29 +556,29 @@ function TestCasesPage() {
               ))}
               {rows.map((t) => (
                 <tr key={t.id} className="group cursor-pointer hover:bg-slate-50 dark:hover:bg-white/[0.03] transition-colors" onClick={() => setEditing(t)}>
-                  <td className="py-5 pl-6" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-4 pl-4 pr-2" onClick={(e) => e.stopPropagation()}>
                     <Checkbox checked={selected.has(t.id)} onCheckedChange={() => toggleOne(t.id)} className="border-slate-300 dark:border-white/20 data-[state=checked]:bg-primary data-[state=checked]:border-primary" />
                   </td>
-                  <td className="py-5 pr-4">
-                    <div className="inline-flex items-center px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-[11px] font-mono font-bold text-slate-600 dark:text-white/70 group-hover:text-primary group-hover:border-primary/30 transition-colors whitespace-nowrap max-w-[160px] truncate">
-                      {t.module}
+                  <td className="py-4 pr-3">
+                    <div title={t.module} className="inline-flex items-center px-2.5 py-1 rounded-xl bg-slate-50 dark:bg-white/5 border border-slate-200 dark:border-white/10 text-[11px] font-mono font-bold text-slate-600 dark:text-white/70 group-hover:text-primary group-hover:border-primary/30 transition-colors whitespace-nowrap max-w-[140px] truncate">
+                      <HighlightText text={t.module} query={q} />
                     </div>
                   </td>
-                  <td className="py-5 pr-4">
-                    <div className="font-bold text-slate-900 dark:text-white text-sm mb-1">{t.title}</div>
-                    <div className="text-xs text-slate-400 dark:text-white/40 line-clamp-1 group-hover:text-slate-600 dark:group-hover:text-white/60 transition-colors font-mono">{t.steps}</div>
+                  <td className="py-4 pr-3 max-w-[260px]">
+                    <div className="font-bold text-slate-900 dark:text-white text-sm mb-0.5 line-clamp-2"><HighlightText text={t.title} query={q} /></div>
+                    <div className="text-xs text-slate-400 dark:text-white/40 line-clamp-1 group-hover:text-slate-600 dark:group-hover:text-white/60 transition-colors font-mono"><HighlightText text={t.steps} query={q} /></div>
                   </td>
-                  <td className="py-5 pr-4">
-                    <div className="text-xs text-slate-500 dark:text-white/50 line-clamp-1">{t.expected}</div>
+                  <td className="py-4 pr-3 max-w-[180px]">
+                    <div title={t.expected} className="text-xs text-slate-500 dark:text-white/50 line-clamp-2"><HighlightText text={t.expected} query={q} /></div>
                   </td>
-                  <td className="py-5 pr-4">{getTypeBadge(t.type)}</td>
-                  <td className="py-5 pr-4" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-4 pr-3">{getTypeBadge(t.type)}</td>
+                  <td className="py-4 pr-3" onClick={(e) => e.stopPropagation()}>
                     <InlinePriority value={t.priority} onChange={(p) => updateInlinePriority(t.id, p)} />
                   </td>
-                  <td className="py-5 pr-4" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-4 pr-3" onClick={(e) => e.stopPropagation()}>
                     <InlineStatus value={t.status} onChange={(s) => updateInlineStatus(t, s)} />
                   </td>
-                  <td className="py-5" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-4 pr-2" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       {getApprovalBadge(t.approval_status)}
                       <div className="flex gap-1 opacity-70 group-hover:opacity-100 transition-opacity">
@@ -602,7 +603,7 @@ function TestCasesPage() {
                       </div>
                     </div>
                   </td>
-                  <td className="py-5 pr-6 text-right" onClick={(e) => e.stopPropagation()}>
+                  <td className="py-4 pr-4 text-right" onClick={(e) => e.stopPropagation()}>
                     <div className="flex justify-end gap-1 opacity-70 group-hover:opacity-100 transition-opacity">
                       <Button size="icon" variant="ghost" className="h-8 w-8 text-slate-400 dark:text-white/50 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-white/10 rounded-full" onClick={() => setEditing(t)}><Pencil className="h-3.5 w-3.5" /></Button>
                       <Button size="icon" variant="ghost" className="h-8 w-8 text-slate-400 dark:text-white/50 hover:text-red-500 hover:bg-red-500/10 rounded-full" onClick={() => remove(t.id)}><Trash2 className="h-3.5 w-3.5" /></Button>

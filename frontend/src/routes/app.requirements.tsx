@@ -13,6 +13,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
+import { HighlightText } from "@/components/highlight-text";
 
 export const Route = createFileRoute("/app/requirements")({
   component: RequirementsPage,
@@ -250,8 +251,8 @@ function RequirementsPage() {
                     </div>
                   </td>
                   <td className="py-4 pr-4">
-                    <div className="font-bold text-slate-900 dark:text-white mb-1">{r.title}</div>
-                    <div className="text-xs text-slate-500 dark:text-white/50 line-clamp-1 max-w-xl leading-relaxed">{r.description}</div>
+                    <div className="font-bold text-slate-900 dark:text-white mb-1"><HighlightText text={r.title} query={q} /></div>
+                    <div className="text-xs text-slate-500 dark:text-white/50 line-clamp-1 max-w-xl leading-relaxed"><HighlightText text={r.description} query={q} /></div>
                   </td>
                   <td className="py-4">{getPriorityBadge(r.priority)}</td>
                   <td className="py-4">{getStatusBadge(r.status)}</td>

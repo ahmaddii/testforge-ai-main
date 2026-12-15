@@ -20,6 +20,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sh
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
+import { HighlightText } from "@/components/highlight-text";
 
 export const Route = createFileRoute("/app/bdd-scenarios")({
   component: BDDScenariosPage,
@@ -28,7 +29,7 @@ export const Route = createFileRoute("/app/bdd-scenarios")({
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function GherkinBlock({ gherkin }: { gherkin: string }) {
+function GherkinBlock({ gherkin, query = "" }: { gherkin: string; query?: string }) {
   return (
     <pre className="text-xs font-mono leading-relaxed whitespace-pre-wrap break-words text-slate-700 dark:text-white/80 bg-slate-50 dark:bg-white/[0.03] p-4 rounded-2xl border border-slate-200 dark:border-white/10 overflow-x-auto">
       {gherkin.split("\n").map((line, i) => {
@@ -36,7 +37,7 @@ function GherkinBlock({ gherkin }: { gherkin: string }) {
         const isKeyword = ["Feature:", "Scenario:", "Given", "When", "Then", "And", "But"].includes(kw);
         return (
           <span key={i} className={isKeyword ? "text-primary font-bold" : ""}>
-            {line}
+            <HighlightText text={line} query={query} />
             {"\n"}
           </span>
         );
@@ -373,7 +374,7 @@ function BDDScenariosPage() {
                   <div className="flex items-start justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="px-2.5 py-1 rounded-lg bg-primary/10 text-primary text-[11px] font-mono font-bold uppercase tracking-wider">
-                        Feature: {sc.feature}
+                        Feature: <HighlightText text={sc.feature} query={search} />
                       </span>
                       {getApprovalBadge(sc.approval_status)}
                     </div>
@@ -429,7 +430,7 @@ function BDDScenariosPage() {
 
                   {/* Title & Project */}
                   <div>
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug">{sc.title}</h3>
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug"><HighlightText text={sc.title} query={search} /></h3>
                     {proj && (
                       <p className="text-[11px] text-slate-400 dark:text-white/40 mt-0.5 flex items-center gap-1">
                         <FolderGit2 className="h-3 w-3" /> {proj.name}
@@ -438,7 +439,7 @@ function BDDScenariosPage() {
                   </div>
 
                   {/* Gherkin block */}
-                  <GherkinBlock gherkin={sc.gherkin} />
+                  <GherkinBlock gherkin={sc.gherkin} query={search} />
                 </div>
 
                 {/* Footer Actions */}

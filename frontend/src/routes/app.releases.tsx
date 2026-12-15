@@ -1,10 +1,11 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Tag, CheckCircle2, AlertTriangle, ShieldCheck, Milestone, Calendar, ArrowRight, Bug, Layers, PlayCircle, Plus, Trash2, Download } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useApp } from "@/lib/store";
+import { HighlightText } from "@/components/highlight-text";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 
@@ -14,6 +15,7 @@ export const Route = createFileRoute("/app/releases")({
 
 function ReleasesPage() {
   const releases = useApp((s) => s.releases);
+  const fetchData = useApp((s) => s.fetchData);
   const signOffRelease = useApp((s) => s.signOffRelease);
   const addRelease = useApp((s) => s.addRelease);
   const deleteRelease = useApp((s) => s.deleteRelease);
@@ -23,6 +25,10 @@ function ReleasesPage() {
   const [search, setSearch] = useState("");
   const [isOpen, setIsOpen] = useState(false);
   const [newRel, setNewRel] = useState({ version: "", title: "", release_date: "" });
+
+  useEffect(() => {
+    fetchData();
+  }, [fetchData]);
 
   const filtered = releases.filter(r => r.version.toLowerCase().includes(search.toLowerCase()) || r.title.toLowerCase().includes(search.toLowerCase()));
 
@@ -72,24 +78,19 @@ function ReleasesPage() {
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white dark:bg-[#14120B] p-6 rounded-3xl border border-slate-200 dark:border-white/10 shadow-none">
         <div>
-          <div className="flex items-center gap-2 mb-1">
-            <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold tracking-wide uppercase bg-primary/10 text-primary border border-primary/20">
-              Should Have · Readiness
-            </span>
-          </div>
           <h1 className="text-2xl font-black text-slate-900 dark:text-white tracking-tight flex items-center gap-2.5">
-            <Milestone className="h-7 w-7 text-primary" /> Release Readiness Tracker
+            <Milestone className="h-7 w-7 text-primary shrink-0" /> Release Readiness Tracker
           </h1>
-          <p className="text-sm text-slate-500 dark:text-white/60">
+          <p className="text-sm text-slate-500 dark:text-white/60 mt-1">
             Map execution runs and defect rates to specific product version milestones to verify production readiness.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 flex-wrap">
           <Input
             placeholder="Search version tag..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-64 h-10 rounded-full border-white/20 bg-background/50 pl-4 text-sm"
+            className="w-full sm:w-60 h-10 rounded-full border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 pl-4 text-sm"
           />
           <Dialog open={isOpen} onOpenChange={setIsOpen}>
             <DialogTrigger asChild>
@@ -205,19 +206,18 @@ function ReleasesPage() {
           return (
             <div
               key={rel.id}
-              className="group bg-white dark:bg-[#14120B] p-6 rounded-3xl border border-slate-200 dark:border-white/10 shadow-none hover:border-primary hover:-translate-y-2 transition-all duration-300 flex flex-col justify-between relative overflow-hidden"
+              className="group bg-white dark:bg-[#14120B] p-6 rounded-3xl border border-slate-200 dark:border-white/10 shadow-none hover:border-primary/40 transition-colors flex flex-col justify-between relative overflow-hidden"
             >
-              <div className="absolute top-0 right-0 w-32 h-32 bg-gradient-to-bl from-primary/10 to-transparent pointer-events-none rounded-bl-full" />
               <div>
-                <div className="flex items-center justify-between gap-3 mb-3">
+                <div className="flex items-center justify-between gap-3 mb-3 flex-wrap">
                   <span className="px-3 py-1 rounded-full text-xs font-mono font-extrabold tracking-wide uppercase bg-primary/10 text-primary border border-primary/20">
-                    {rel.version}
+                    <HighlightText text={rel.version} query={search} />
                   </span>
                   <span
                     className={`px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1.5 ${isSignedOff
                       ? "bg-green-500/10 text-green-500 border border-green-500/20"
                       : liveBlockingBugs > 0
-                        ? "bg-red-500/10 text-red-500 border border-red-500/20 animate-pulse"
+                        ? "bg-red-500/10 text-red-500 border border-red-500/20"
                         : "bg-blue-500/10 text-blue-500 border border-blue-500/20"
                       }`}
                   >
@@ -225,20 +225,22 @@ function ReleasesPage() {
                     {isSignedOff ? "Released" : liveBlockingBugs > 0 ? "At Risk" : "Ready"}
                   </span>
                 </div>
-                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-2 tracking-tight">{rel.title}</h3>
-                <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-white/50 print:text-black mb-6 font-mono">
-                  <Calendar className="h-3.5 w-3.5" /> Target Release: {rel.release_date}
+                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-2 tracking-tight break-words">
+                  <HighlightText text={rel.title} query={search} />
+                </h3>
+                <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-white/50 print:text-black mb-5 font-mono">
+                  <Calendar className="h-3.5 w-3.5 shrink-0" /> Target Release: {rel.release_date || "TBD"}
                 </div>
 
                 {/* Readiness Meter */}
-                <div className="bg-slate-50/50 dark:bg-[#14120B]/30 p-4 rounded-2xl border border-white/10 mb-6 space-y-3 print:bg-white print:border-slate-300">
+                <div className="bg-slate-50 dark:bg-white/[0.03] p-4 rounded-2xl border border-slate-200/80 dark:border-white/10 mb-5 space-y-2.5 print:bg-white print:border-slate-300">
                   <div className="flex justify-between items-center text-xs font-bold">
                     <span className="text-slate-600 dark:text-white/70 print:text-black">Readiness Score</span>
                     <span className={`text-base font-black font-mono ${finalReadiness >= 90 ? "text-green-500" : finalReadiness >= 80 ? "text-amber-500" : "text-red-500"}`}>
                       {finalReadiness}%
                     </span>
                   </div>
-                  <div className="h-2.5 w-full bg-slate-200 dark:bg-white/10 rounded-full overflow-hidden">
+                  <div className="h-2 w-full bg-slate-200 dark:bg-white/10 rounded-full overflow-hidden">
                     <div
                       style={{ width: `${finalReadiness}%` }}
                       className={`h-full rounded-full transition-all duration-500 ${finalReadiness >= 90 ? "bg-green-500" : finalReadiness >= 80 ? "bg-amber-500" : "bg-red-500"
@@ -248,26 +250,26 @@ function ReleasesPage() {
                 </div>
 
                 {/* Stats breakdown */}
-                <div className="grid grid-cols-3 gap-3 mb-6 font-mono">
-                  <div className="p-3 rounded-2xl bg-white/50 dark:bg-white/5 border border-white/10 flex flex-col items-center print:border-slate-300">
+                <div className="grid grid-cols-3 gap-2.5 mb-5 font-mono">
+                  <div className="p-3 rounded-2xl bg-slate-50 dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/10 flex flex-col items-center text-center print:border-slate-300">
                     <PlayCircle className="h-4 w-4 text-primary mb-1" />
                     <span className="text-lg font-black text-slate-900 dark:text-white print:text-black">{liveRunsExecuted}</span>
-                    <span className="text-[10px] text-slate-400 dark:text-white/40 uppercase font-bold tracking-wider print:text-black">Runs Executed</span>
+                    <span className="text-[10px] text-slate-500 dark:text-white/40 uppercase font-bold tracking-wider leading-tight print:text-black">Runs</span>
                   </div>
-                  <div className={`p-3 rounded-2xl border flex flex-col items-center ${liveBlockingBugs > 0 ? "bg-red-500/10 border-red-500/20 text-red-500 animate-pulse" : "bg-white/50 dark:bg-white/5 border-white/10 print:border-slate-300"}`}>
+                  <div className={`p-3 rounded-2xl border flex flex-col items-center text-center ${liveBlockingBugs > 0 ? "bg-red-500/10 border-red-500/20 text-red-500" : "bg-slate-50 dark:bg-white/[0.03] border-slate-200/80 dark:border-white/10 print:border-slate-300"}`}>
                     <Bug className="h-4 w-4 mb-1" />
                     <span className="text-lg font-black">{liveBlockingBugs}</span>
-                    <span className="text-[10px] text-slate-400 dark:text-white/40 uppercase font-bold tracking-wider print:text-black">Blocking Bugs</span>
+                    <span className="text-[10px] text-slate-500 dark:text-white/40 uppercase font-bold tracking-wider leading-tight print:text-black">Blockers</span>
                   </div>
-                  <div className="p-3 rounded-2xl bg-white/50 dark:bg-white/5 border border-white/10 flex flex-col items-center print:border-slate-300">
+                  <div className="p-3 rounded-2xl bg-slate-50 dark:bg-white/[0.03] border border-slate-200/80 dark:border-white/10 flex flex-col items-center text-center print:border-slate-300">
                     <ShieldCheck className="h-4 w-4 text-green-500 mb-1" />
                     <span className="text-lg font-black text-green-500">{liveCoverage}%</span>
-                    <span className="text-[10px] text-slate-400 dark:text-white/40 uppercase font-bold tracking-wider print:text-black">Test Coverage</span>
+                    <span className="text-[10px] text-slate-500 dark:text-white/40 uppercase font-bold tracking-wider leading-tight print:text-black">Coverage</span>
                   </div>
                 </div>
               </div>
 
-              <div className="pt-4 border-t border-slate-100 dark:border-white/10 flex items-center justify-between print:border-slate-300">
+              <div className="pt-4 border-t border-slate-100 dark:border-white/10 flex items-center justify-between flex-wrap gap-2 print:border-slate-300">
                 <span className="text-xs text-slate-400 dark:text-white/40 font-mono truncate max-w-[120px] print:text-black">ID: {rel.id}</span>
                 <div className="flex items-center gap-2">
                   <Button onClick={downloadPDF} variant="ghost" size="icon" title="Export PDF Scorecard" className="h-9 w-9 rounded-full hover:bg-primary/10 hover:text-primary text-slate-400">

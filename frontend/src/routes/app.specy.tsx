@@ -440,8 +440,27 @@ function SpecyPage() {
   const [selectedProjectId, setSelectedProjectId] = useState<string>("all");
   const [input, setInput] = useState("");
   const [inputFocused, setInputFocused] = useState(false);
-  const [messages, setMessages] = useState<Message[]>([]);
+  const [conversationId, setConversationId] = useState<string>(() => {
+    if (typeof window === "undefined") return `specy-${Date.now()}`;
+    const saved = localStorage.getItem("specy_active_conversation_id");
+    if (saved) return saved;
+    const fresh = `specy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    localStorage.setItem("specy_active_conversation_id", fresh);
+    return fresh;
+  });
+  const [messages, setMessages] = useState<Message[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = localStorage.getItem("specy_active_messages");
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [loading, setLoading] = useState(false);
+  const [streamingReply, setStreamingReply] = useState<string>("");
   const [executionProgress, setExecutionProgress] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
   const [expandedSources, setExpandedSources] = useState<Record<number, boolean>>({});
@@ -474,7 +493,16 @@ function SpecyPage() {
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, executionProgress, loading]);
+  }, [messages, streamingReply, executionProgress, loading]);
+
+  // Persist active conversation memory across route changes and page reloads
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      localStorage.setItem("specy_active_conversation_id", conversationId);
+      localStorage.setItem("specy_active_messages", JSON.stringify(messages.slice(-40)));
+    } catch {}
+  }, [conversationId, messages]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId) || null,
@@ -562,9 +590,16 @@ function SpecyPage() {
   }
 
   function resetSession() {
+    const freshId = `specy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setConversationId(freshId);
     setMessages([]);
+    setStreamingReply("");
     setInput("");
     setExecutionProgress(null);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("specy_active_conversation_id", freshId);
+      localStorage.removeItem("specy_active_messages");
+    }
     textareaRef.current?.focus();
   }
 
@@ -605,7 +640,7 @@ function SpecyPage() {
     const message = text.trim();
     if (!message || loading) return;
 
-    const historySnapshot = messages.slice(-10).map((m) => ({
+    const historySnapshot = messages.slice(-20).map((m) => ({
       role: m.role,
       content: m.content,
     }));
@@ -615,11 +650,13 @@ function SpecyPage() {
     setMessages(newMessages);
     setInput("");
     setLoading(true);
+    setStreamingReply("");
     setExecutionProgress("Connecting to Specy autonomous agent…");
 
     try {
       const payload: Record<string, any> = {
         message,
+        conversation_id: conversationId,
         history: historySnapshot,
         qa_tools: {
           playwright_runner: qaTools.playwrightRunner,
@@ -672,8 +709,12 @@ function SpecyPage() {
                 event.type === "case_complete"
               ) {
                 setExecutionProgress(event.message);
+              } else if (event.type === "token" && typeof event.delta === "string") {
+                setStreamingReply((prev) => prev + event.delta);
+                setExecutionProgress(null);
               } else if (event.type === "complete") {
                 result = event;
+                setStreamingReply("");
               } else if (event.type === "error") {
                 throw new Error(event.error || "Specy could not complete this action.");
               }
@@ -724,6 +765,7 @@ function SpecyPage() {
       setMessages([...newMessages, errorMsg]);
     } finally {
       setLoading(false);
+      setStreamingReply("");
       setExecutionProgress(null);
     }
   }
@@ -1193,8 +1235,26 @@ function SpecyPage() {
                 );
               })}
 
+              {/* Live Token-by-Token Streaming Assistant Message */}
+              {loading && streamingReply && (
+                <div className="flex justify-start">
+                  <div className="w-full max-w-3xl">
+                    <div className="space-y-3 rounded-2xl border border-emerald-500/20 bg-zinc-900/60 p-4 sm:p-5 text-sm text-zinc-200 shadow-lg shadow-black/20">
+                      <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-emerald-400">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                        <span>Specy · Streaming live</span>
+                      </div>
+                      <div className="space-y-1">
+                        <MarkdownContent content={streamingReply} />
+                        <span className="inline-block w-2 h-4 bg-emerald-400 animate-pulse align-middle rounded-sm" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Real-time Streaming Progress Indicator */}
-              {loading && (
+              {loading && !streamingReply && (
                 <div className="flex items-start gap-3 rounded-xl border border-emerald-500/20 bg-zinc-900/70 p-3.5 text-xs text-zinc-300 max-w-xl shadow-lg shadow-black/20">
                   <div className="relative mt-0.5 shrink-0">
                     <LoaderCircle className="w-4 h-4 animate-spin text-emerald-400" />

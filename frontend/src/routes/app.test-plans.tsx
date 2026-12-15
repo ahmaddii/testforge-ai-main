@@ -17,6 +17,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu";
 import { useApp, type TestPlanItem } from "@/lib/store";
+import { HighlightText } from "@/components/highlight-text";
 import { toast } from "sonner";
 
 export const Route = createFileRoute("/app/test-plans")({
@@ -25,7 +26,7 @@ export const Route = createFileRoute("/app/test-plans")({
 
 // ── Status badge helper ────────────────────────────────────────────────────────
 function statusClass(status: string) {
-  if (status === "In Progress") return "bg-primary/10 text-primary border border-primary/20 animate-pulse";
+  if (status === "In Progress") return "bg-primary/10 text-primary border border-primary/20";
   if (status === "Completed") return "bg-green-500/10 text-green-500 border border-green-500/20";
   return "bg-amber-500/10 text-amber-500 border border-amber-500/20";
 }
@@ -49,9 +50,15 @@ function ManageTestCasesDialog({ planId, planName, projectId, open, onClose }: M
   const planTestCaseIds = useApp((s) => s.planTestCaseIds);
   const setPlanTestCaseIds = useApp((s) => s.setPlanTestCaseIds);
 
-  const projectCases = testCases.filter(
+  const [showAllProjects, setShowAllProjects] = useState(false);
+
+  const projectOnlyCount = testCases.filter(
     (t) => !projectId || t.project_id === projectId
-  );
+  ).length;
+
+  const projectCases = showAllProjects || !projectId
+    ? testCases
+    : testCases.filter((t) => t.project_id === projectId);
   const assignedIds: string[] = planTestCaseIds[planId] ?? [];
 
   const [draft, setDraft] = useState<string[]>(() => assignedIds);
@@ -63,7 +70,7 @@ function ManageTestCasesDialog({ planId, planName, projectId, open, onClose }: M
   );
 
   const available = filteredProjectCases.filter((t) => !draft.includes(t.id));
-  const assigned = projectCases.filter((t) => draft.includes(t.id));
+  const assigned = testCases.filter((t) => draft.includes(t.id));
 
   const addToPlan = (id: string) => setDraft((prev) => (prev.includes(id) ? prev : [...prev, id]));
   const removeFromPlan = (id: string) => setDraft((prev) => prev.filter((x) => x !== id));
@@ -91,14 +98,42 @@ function ManageTestCasesDialog({ planId, planName, projectId, open, onClose }: M
           </DialogTitle>
         </DialogHeader>
 
-        <div className="relative mt-2">
-          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
-          <Input
-            placeholder="Filter available test cases by title or module..."
-            value={caseSearch}
-            onChange={(e) => setCaseSearch(e.target.value)}
-            className="pl-9 h-9 rounded-xl text-xs bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10"
-          />
+        <div className="flex items-center gap-2 mt-2 flex-wrap">
+          <div className="relative flex-1 min-w-[200px]">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+            <Input
+              placeholder="Filter available test cases by title or module..."
+              value={caseSearch}
+              onChange={(e) => setCaseSearch(e.target.value)}
+              className="pl-9 h-9 rounded-xl text-xs bg-slate-50 dark:bg-white/5 border-slate-200 dark:border-white/10"
+            />
+          </div>
+          {projectId && testCases.length > projectOnlyCount && (
+            <div className="flex items-center rounded-xl bg-slate-100 dark:bg-white/5 p-0.5 border border-slate-200 dark:border-white/10 text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setShowAllProjects(false)}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                  !showAllProjects
+                    ? "bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-sm"
+                    : "text-slate-500 dark:text-white/40 hover:text-slate-800 dark:hover:text-white/70"
+                }`}
+              >
+                This Project ({projectOnlyCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAllProjects(true)}
+                className={`px-2.5 py-1 rounded-lg transition-colors ${
+                  showAllProjects
+                    ? "bg-white dark:bg-white/15 text-slate-900 dark:text-white shadow-sm"
+                    : "text-slate-500 dark:text-white/40 hover:text-slate-800 dark:hover:text-white/70"
+                }`}
+              >
+                All Projects ({testCases.length})
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3" style={{ minHeight: 300 }}>
@@ -638,19 +673,18 @@ function TestPlansPage() {
           return (
             <div
               key={plan.id}
-              className="group bg-white dark:bg-[#14120B] p-6 rounded-3xl border border-slate-200 dark:border-white/10 shadow-none hover:border-primary hover:-translate-y-1 transition-all duration-300 flex flex-col justify-between relative overflow-hidden"
+              className="group bg-white dark:bg-[#14120B] p-6 rounded-3xl border border-slate-200 dark:border-white/10 shadow-none hover:border-primary/40 transition-colors flex flex-col justify-between relative overflow-hidden min-w-0"
             >
-              <div className="absolute top-0 right-0 w-32 h-32 bg-gradient-to-bl from-primary/10 to-transparent pointer-events-none rounded-bl-full" />
-              <div>
+              <div className="min-w-0">
                 {/* Top row: sprint badge + status */}
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="px-3 py-1 rounded-full text-xs font-extrabold tracking-wide bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-white/80 border border-slate-200 dark:border-white/10">
-                      {plan.sprint}
+                <div className="flex items-start justify-between gap-2 mb-4">
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <span className="px-3 py-1 rounded-full text-xs font-extrabold tracking-wide bg-slate-100 dark:bg-white/10 text-slate-700 dark:text-white/80 border border-slate-200 dark:border-white/10 max-w-full truncate">
+                      <HighlightText text={plan.sprint} query={search} />
                     </span>
                     {(plan.start_date || plan.end_date) && (
-                      <span className="flex items-center gap-1 text-[11px] font-mono text-slate-400 dark:text-white/40">
-                        <Calendar className="h-3 w-3" /> {plan.start_date} → {plan.end_date}
+                      <span className="flex items-center gap-1 text-[11px] font-mono text-slate-400 dark:text-white/40 whitespace-nowrap">
+                        <Calendar className="h-3 w-3 shrink-0" /> {plan.start_date} → {plan.end_date}
                       </span>
                     )}
                   </div>
@@ -660,19 +694,19 @@ function TestPlansPage() {
                   </span>
                 </div>
 
-                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-1 group-hover:text-primary transition-colors tracking-tight">
-                  {plan.name}
+                <h3 className="text-xl font-bold text-slate-900 dark:text-white mb-1 group-hover:text-primary transition-colors tracking-tight break-words">
+                  <HighlightText text={plan.name} query={search} />
                 </h3>
-                <div className="text-xs text-primary/80 dark:text-primary/60 font-medium mb-2 flex items-center gap-1.5">
-                  <FolderGit2 className="h-3.5 w-3.5" /> Project: {planProject?.name || "Default Project"}
+                <div className="text-xs text-primary/80 dark:text-primary/60 font-medium mb-2 flex items-center gap-1.5 truncate">
+                  <FolderGit2 className="h-3.5 w-3.5 shrink-0" /> Project: {planProject?.name || "Default Project"}
                 </div>
 
                 {/* Linked Release Version */}
-                <div className="flex items-center gap-1.5 mb-3">
-                  <Tag className="h-3 w-3 text-purple-500" />
+                <div className="flex items-center gap-1.5 mb-3 min-w-0">
+                  <Tag className="h-3 w-3 text-purple-500 shrink-0" />
                   {linkedRelease ? (
-                    <span className="text-[11px] font-bold text-purple-600 dark:text-purple-400">
-                      Release {linkedRelease.version}: {linkedRelease.title} ({linkedRelease.status})
+                    <span className="text-[11px] font-bold text-purple-600 dark:text-purple-400 truncate">
+                      Release <HighlightText text={linkedRelease.version} query={search} />: {linkedRelease.title} ({linkedRelease.status})
                     </span>
                   ) : (
                     <span className="text-[11px] text-slate-400 dark:text-white/30 italic">

@@ -13,6 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useApp } from "@/lib/store";
+import { useAIGeneratorStore } from "@/lib/ai-generator-store";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import GrayAgent from "./Gray-agent";
 import { GeminiIcon } from "@/components/gemini-icon";
@@ -116,8 +117,8 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     title: "Test Planning",
     items: [
       { to: "/app/requirements", label: "Requirements", icon: ListChecks },
-      { to: "/app/test-plans", label: "Test Plans", icon: Layers, moduleBadge: "3" },
-      { to: "/app/releases", label: "Releases", icon: Milestone, moduleBadge: "3" },
+      { to: "/app/test-plans", label: "Test Plans", icon: Layers, moduleBadge: "M3" },
+      { to: "/app/releases", label: "Releases", icon: Milestone, moduleBadge: "M3" },
       { to: "/app/environments", label: "Environments", icon: Server },
     ]
   },
@@ -125,14 +126,14 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
     title: "Execution & AI",
     items: [
       { to: "/app/specy", label: "Specy AI Agent", icon: GrayAgent },
-      { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck, moduleBadge: "4" },
-      { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon, pro: true, requiredFeature: "aiTestGenerator", moduleBadge: "1" },
-      { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles, moduleBadge: "5" },
-      { to: "/app/bdd-scenarios", label: "BDD Scenarios", icon: BookOpen, moduleBadge: "2" },
-      { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical, moduleBadge: "2" },
+      { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck },
+      { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon, pro: true, requiredFeature: "aiTestGenerator", moduleBadge: "M1" },
+      { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles },
+      { to: "/app/bdd-scenarios", label: "BDD Scenarios", icon: BookOpen, moduleBadge: "M2" },
+      { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical, moduleBadge: "M2" },
       { to: "/app/runs", label: "Manual AI Runs", icon: Activity },
       { to: "/app/run-comparison", label: "Run Comparison", icon: GitCompare, pro: true, requiredFeature: "runComparison" },
-      { to: "/app/defects", label: "Defects", icon: Bug, moduleBadge: "6" },
+      { to: "/app/defects", label: "Defects", icon: Bug },
     ]
   },
   {
@@ -182,6 +183,7 @@ function AppLayout() {
   const billing = useApp((s) => s.billing);
   const notifications = useApp((s) => s.notifications);
   const markAllNotificationsRead = useApp((s) => s.markAllNotificationsRead);
+  const isAiGenerating = useAIGeneratorStore((s) => s.generating || s.generatingBDD);
 
   const unreadNotificationsCount = useMemo(() => {
     return notifications ? notifications.filter(n => !n.read).length : 0;
@@ -199,6 +201,9 @@ function AppLayout() {
     };
   }, []);
   const pathname = useRouterState({ select: (r) => r.location.pathname });
+  const isSpecy = useRouterState({
+    select: (r) => r.matches.some((m) => m.routeId === "/app/specy" || m.routeId.startsWith("/app/specy/")),
+  });
   const [isBootSyncing, setIsBootSyncing] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [showSearchResults, setShowSearchResults] = useState(false);
@@ -483,7 +488,6 @@ function AppLayout() {
     setSearchText("");
   };
 
-  const isSpecy = pathname === "/app/specy" || pathname.startsWith("/app/specy");
   if (isSpecy) {
     return <Outlet />;
   }
@@ -509,11 +513,11 @@ function AppLayout() {
                       return (
                         <SidebarMenuItem key={n.to} className="relative">
                           <SidebarMenuButton asChild isActive={isActive} tooltip={n.label} className="h-8 py-1.5">
-                            <Link to={n.to as any} className="flex items-center gap-2 w-full">
+                            <Link to={n.to as any} preload="intent" className="flex items-center gap-2 w-full">
                               {n.to === "/app/specy" ? (
                                 <GrayAgent size={18} color="#71717a" eyeColor="#ffffff" />
                               ) : n.to === "/app/ai-generator" ? (
-                                <GeminiIcon alt="" className="h-4 w-4 shrink-0 object-contain" />
+                                <GeminiIcon alt="" className={`h-4 w-4 shrink-0 object-contain ${isAiGenerating ? "animate-spin" : ""}`} />
                               ) : (
                                 <n.icon className="h-4 w-4 shrink-0" />
                               )}
@@ -573,8 +577,8 @@ function AppLayout() {
         </Sidebar>
 
         <div className="flex-1 flex flex-col min-w-0 relative">
-          <div className="sticky top-0 z-30 p-4">
-            <header className="flex h-14 items-center gap-3 rounded-2xl border border-white/20 dark:border-white/10 bg-white dark:bg-[#14120B] px-4 shadow-none ring-1 ring-black/5 dark:ring-white/5">
+          <div className="sticky top-0 z-30 bg-background/95 backdrop-blur-md px-4 pt-3 pb-2">
+            <header className="flex h-14 items-center gap-3 rounded-2xl border border-slate-200 dark:border-white/10 bg-white dark:bg-[#14120B] px-4 shadow-none">
               <SidebarTrigger className="text-foreground/70 hover:text-foreground transition-colors" />
               <div className="hidden md:flex items-center gap-1.5 text-sm text-muted-foreground ml-1">
                 <span className="font-medium text-foreground/80">Speclane</span>

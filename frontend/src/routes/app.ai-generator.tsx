@@ -31,35 +31,17 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { useApp, type TestType } from "@/lib/store";
-import { api } from "@/lib/api";
+import {
+  useAIGeneratorStore,
+  type GeneratedCase,
+  type BDDScenario,
+} from "@/lib/ai-generator-store";
 import { toast } from "sonner";
 import GrayAgent from "./Gray-agent";
 
 export const Route = createFileRoute("/app/ai-generator")({
   component: AIGeneratorPage,
 });
-
-// ── Types ─────────────────────────────────────────────────────────────────────
-
-type GeneratedCase = {
-  id: string;
-  project_id: string;
-  title: string;
-  module: string;
-  type: TestType;
-  priority: "High" | "Medium" | "Low";
-  steps: string[];
-  expected: string;
-  gherkin?: string;
-};
-
-type BDDScenario = {
-  id: string;
-  title: string;
-  gherkin: string;
-};
-
-type ActiveTab = "test-cases" | "bdd-scenarios";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -501,20 +483,37 @@ function AIGeneratorPage() {
   const addTestCase = useApp((s) => s.addTestCase);
   const addBDDScenario = useApp((s) => s.addBDDScenario);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string>(projects[0]?.id || "");
-  const [selectedReq, setSelectedReq] = useState<string>("");
-  const [customPrompt, setCustomPrompt] = useState<string>("");
-  const [generating, setGenerating] = useState<boolean>(false);
-  const [generatingBDD, setGeneratingBDD] = useState<boolean>(false);
-  const [results, setResults] = useState<GeneratedCase[]>([]);
-  const [bddScenarios, setBddScenarios] = useState<BDDScenario[]>([]);
-  const [bddFeature, setBddFeature] = useState<string>("");
-  const [savedIds, setSavedIds] = useState<string[]>([]);
-  const [savedBddIds, setSavedBddIds] = useState<string[]>([]);
-  const [activeTab, setActiveTab] = useState<ActiveTab>("test-cases");
-  const [limitError, setLimitError] = useState<{ plan?: string; limit?: number } | null>(null);
-  const [githubContextFetched, setGithubContextFetched] = useState<boolean | null>(null);
-  const [fetchedRepoName, setFetchedRepoName] = useState<string | null>(null);
+  const selectedProjectId = useAIGeneratorStore((s) => s.selectedProjectId);
+  const selectedReq = useAIGeneratorStore((s) => s.selectedReq);
+  const customPrompt = useAIGeneratorStore((s) => s.customPrompt);
+  const generating = useAIGeneratorStore((s) => s.generating);
+  const generatingBDD = useAIGeneratorStore((s) => s.generatingBDD);
+  const results = useAIGeneratorStore((s) => s.results);
+  const bddScenarios = useAIGeneratorStore((s) => s.bddScenarios);
+  const bddFeature = useAIGeneratorStore((s) => s.bddFeature);
+  const savedIds = useAIGeneratorStore((s) => s.savedIds);
+  const savedBddIds = useAIGeneratorStore((s) => s.savedBddIds);
+  const activeTab = useAIGeneratorStore((s) => s.activeTab);
+  const limitError = useAIGeneratorStore((s) => s.limitError);
+  const githubContextFetched = useAIGeneratorStore((s) => s.githubContextFetched);
+  const fetchedRepoName = useAIGeneratorStore((s) => s.fetchedRepoName);
+  const githubFiles = useAIGeneratorStore((s) => s.githubFiles);
+  const githubTotalChars = useAIGeneratorStore((s) => s.githubTotalChars);
+  const [showGithubProof, setShowGithubProof] = useState(true);
+  const [previewFilePath, setPreviewFilePath] = useState<string | null>(null);
+
+  const setSelectedProjectId = useAIGeneratorStore((s) => s.setSelectedProjectId);
+  const setSelectedReq = useAIGeneratorStore((s) => s.setSelectedReq);
+  const setCustomPrompt = useAIGeneratorStore((s) => s.setCustomPrompt);
+  const setActiveTab = useAIGeneratorStore((s) => s.setActiveTab);
+  const setGithubContextFetched = useAIGeneratorStore((s) => s.setGithubContextFetched);
+  const updateResult = useAIGeneratorStore((s) => s.updateResult);
+  const discardResult = useAIGeneratorStore((s) => s.discardResult);
+  const markSavedId = useAIGeneratorStore((s) => s.markSavedId);
+  const updateBddScenario = useAIGeneratorStore((s) => s.updateBddScenario);
+  const markSavedBddId = useAIGeneratorStore((s) => s.markSavedBddId);
+  const handleGenerate = useAIGeneratorStore((s) => s.generateTestCases);
+  const handleGenerateBDD = useAIGeneratorStore((s) => s.generateBDDScenarios);
 
   useEffect(() => {
     fetchData();
@@ -524,7 +523,7 @@ function AIGeneratorPage() {
     if (projects.length > 0 && !selectedProjectId) {
       setSelectedProjectId(projects[0].id);
     }
-  }, [projects, selectedProjectId]);
+  }, [projects, selectedProjectId, setSelectedProjectId]);
 
   const selectedProject = useMemo(
     () => projects.find((p) => p.id === selectedProjectId),
@@ -544,147 +543,6 @@ function AIGeneratorPage() {
     [requirements, selectedReq]
   );
 
-  // ── Generate Test Cases (Preview for Review & Refinement before saving) ──
-
-  const handleGenerate = async () => {
-    if (!selectedReq && !customPrompt.trim()) {
-      toast.error("Please select a requirement or enter a custom prompt");
-      return;
-    }
-
-    const targetReq = requirements.find((r) => r.id === selectedReq);
-    const targetProjectId = targetReq?.project_id || selectedProjectId || projects[0]?.id;
-    if (!targetProjectId) {
-      toast.error("No active project found. Please create a project first.");
-      return;
-    }
-
-    setGenerating(true);
-    setResults([]);
-    setSavedIds([]);
-    setLimitError(null);
-    setGithubContextFetched(null);
-
-    try {
-      let targetReqId = selectedReq === "ALL" ? undefined : selectedReq;
-
-      if (!targetReqId && customPrompt.trim()) {
-        const newReq = await api.post("/requirements", {
-          project_id: targetProjectId,
-          title: customPrompt.trim().length > 50 ? customPrompt.trim().substring(0, 50) + "..." : customPrompt.trim(),
-          description: customPrompt.trim(),
-          priority: "High",
-          status: "Approved",
-        });
-        targetReqId = newReq.id;
-        await fetchData();
-      }
-
-      const data = await api.post("/generate", {
-        project_id: targetProjectId,
-        requirement_id: targetReqId || undefined,
-        preview: true,
-      });
-
-      const generatedCases: GeneratedCase[] = (data.cases || []).map((tc: any, idx: number) => ({
-        id: tc.temp_id || tc.id || `gen-${Date.now()}-${idx}`,
-        project_id: targetProjectId,
-        title: tc.title || "Untitled Test Scenario",
-        module: tc.module || targetReq?.title || "AI Discovered",
-        type: (tc.type === "negative" || tc.type === "edge" ? tc.type : "positive") as TestType,
-        priority: (tc.priority === "Low" || tc.priority === "Medium" ? tc.priority : "High") as "High" | "Medium" | "Low",
-        steps: Array.isArray(tc.steps)
-          ? tc.steps
-          : typeof tc.steps === "string"
-          ? tc.steps.split("\n").filter(Boolean)
-          : ["Execute verification steps"],
-        expected: tc.expected || "Assert successful outcome",
-        gherkin: tc.gherkin || undefined,
-      }));
-
-      setResults(generatedCases);
-      setGithubContextFetched(data.github_context_fetched ?? null);
-      setFetchedRepoName(data.repo_name ?? null);
-      setActiveTab("test-cases");
-      toast.success(
-        `Synthesized ${generatedCases.length} test cases! Review, refine, and save to your repository.`
-      );
-    } catch (err: any) {
-      console.error("AI Generation Error:", err);
-      if (
-        err?.code === "billing_limit_exceeded" ||
-        err?.error?.includes("monthly AI generation limit")
-      ) {
-        setLimitError(err?.details || { plan: "free", limit: 1 });
-      } else {
-        toast.error(err?.error || err?.message || "Failed to generate test cases via AI.");
-      }
-    } finally {
-      setGenerating(false);
-    }
-  };
-
-  // ── Generate BDD Scenarios ───────────────────────────────────────────────
-
-  const handleGenerateBDD = async () => {
-    if (!selectedReq && !customPrompt.trim()) {
-      toast.error("Please select a requirement or enter a custom prompt");
-      return;
-    }
-
-    const targetReq = requirements.find((r) => r.id === selectedReq);
-    const targetProjectId = targetReq?.project_id || selectedProjectId || projects[0]?.id;
-    if (!targetProjectId) {
-      toast.error("No active project found. Please create a project first.");
-      return;
-    }
-
-    setGeneratingBDD(true);
-    setBddScenarios([]);
-    setSavedBddIds([]);
-    setBddFeature("");
-    setGithubContextFetched(null);
-
-    try {
-      let targetReqId = selectedReq === "ALL" ? undefined : selectedReq;
-
-      if (!targetReqId && customPrompt.trim()) {
-        const newReq = await api.post("/requirements", {
-          project_id: targetProjectId,
-          title: customPrompt.trim().length > 50 ? customPrompt.trim().substring(0, 50) + "..." : customPrompt.trim(),
-          description: customPrompt.trim(),
-          priority: "High",
-          status: "Approved",
-        });
-        targetReqId = newReq.id;
-        await fetchData();
-      }
-
-      const data = await api.post("/generate/bdd", {
-        project_id: targetProjectId,
-        requirement_id: targetReqId || undefined,
-      });
-
-      const scenarios: BDDScenario[] = (data.scenarios || []).map((s: any, idx: number) => ({
-        id: `bdd-${Date.now()}-${idx}`,
-        title: s.title || `Scenario ${idx + 1}`,
-        gherkin: s.gherkin || "",
-      }));
-
-      setBddFeature(data.feature || "");
-      setBddScenarios(scenarios);
-      setGithubContextFetched(data.github_context_fetched ?? null);
-      setFetchedRepoName(data.repo_name ?? null);
-      setActiveTab("bdd-scenarios");
-      toast.success(`Generated ${scenarios.length} BDD Gherkin scenarios!`);
-    } catch (err: any) {
-      console.error("BDD Generation Error:", err);
-      toast.error(err?.error || err?.message || "Failed to generate BDD scenarios.");
-    } finally {
-      setGeneratingBDD(false);
-    }
-  };
-
   // ── Save & Refine handlers ───────────────────────────────────────────────
 
   const handleSaveToSuite = async (item: GeneratedCase) => {
@@ -700,16 +558,16 @@ function AIGeneratorPage() {
       status: "Pending",
       approval_status: "Draft",
     });
-    setSavedIds((prev) => (prev.includes(item.id) ? prev : [...prev, item.id]));
+    markSavedId(item.id);
     toast.success(`Saved "${item.title}" to Test Case Repository!`);
   };
 
   const handleUpdateDraft = (updated: GeneratedCase) => {
-    setResults((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+    updateResult(updated);
   };
 
   const handleDiscardDraft = (id: string) => {
-    setResults((prev) => prev.filter((r) => r.id !== id));
+    discardResult(id);
     toast.info("Discarded generated case");
   };
 
@@ -748,7 +606,7 @@ function AIGeneratorPage() {
       toast.error("Failed to save BDD scenario — make sure backend server is restarted on port 3001.");
       return false;
     }
-    setSavedBddIds((prev) => (prev.includes(scenario.id) ? prev : [...prev, scenario.id]));
+    markSavedBddId(scenario.id);
     toast.success(`Saved "${parsed.title}" to BDD Scenarios!`);
     return true;
   };
@@ -1038,20 +896,71 @@ function AIGeneratorPage() {
             </div>
 
             {githubContextFetched !== null && (
-              <span
-                className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full ${
+              <button
+                type="button"
+                onClick={() => githubFiles.length > 0 && setShowGithubProof((v) => !v)}
+                className={`flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-full transition-colors ${
                   githubContextFetched
-                    ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                    : "bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-white/40"
+                    ? "bg-green-500/10 text-green-600 dark:text-green-400 border border-green-500/20 hover:bg-green-500/20 cursor-pointer"
+                    : "bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-white/40 cursor-default"
                 }`}
               >
                 <Github className="h-3.5 w-3.5" />
                 {githubContextFetched
-                  ? `GitHub code context used${fetchedRepoName ? ` (${fetchedRepoName})` : ""}`
+                  ? `GitHub code context used${fetchedRepoName ? ` (${fetchedRepoName})` : ""}${githubFiles.length > 0 ? ` · ${githubFiles.length} files` : ""}`
                   : "Requirements only"}
-              </span>
+                {githubFiles.length > 0 && (
+                  showGithubProof ? <ChevronUp className="h-3.5 w-3.5 ml-0.5" /> : <ChevronDown className="h-3.5 w-3.5 ml-0.5" />
+                )}
+              </button>
             )}
           </div>
+
+          {/* ── GitHub Source-Code Context Proof Panel ── */}
+          {githubContextFetched && githubFiles.length > 0 && showGithubProof && (
+            <div className="p-5 rounded-2xl border border-green-500/25 bg-green-500/[0.04] space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="flex items-center gap-2 text-xs font-bold text-green-700 dark:text-green-400 uppercase tracking-wider">
+                  <Github className="h-4 w-4" />
+                  Retrieved Source-Code Context ({githubFiles.length} files · {(githubTotalChars / 1024).toFixed(1)} KB sent to Gemini)
+                </div>
+                {fetchedRepoName && (
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-white/50">
+                    github.com/{fetchedRepoName}
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {githubFiles.map((f) => {
+                  const active = (previewFilePath || githubFiles[0]?.path) === f.path;
+                  return (
+                    <button
+                      key={f.path}
+                      type="button"
+                      onClick={() => setPreviewFilePath(f.path)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-mono transition-colors border ${
+                        active
+                          ? "bg-primary text-primary-foreground border-primary font-bold"
+                          : "bg-white dark:bg-white/5 text-slate-700 dark:text-white/70 border-slate-200 dark:border-white/10 hover:border-primary/40"
+                      }`}
+                    >
+                      {f.path} <span className="opacity-60">({(f.size / 1024).toFixed(1)}KB)</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {(() => {
+                const activeFile = githubFiles.find((f) => f.path === previewFilePath) || githubFiles[0];
+                if (!activeFile) return null;
+                return (
+                  <pre className="text-[11px] font-mono leading-relaxed whitespace-pre-wrap break-words text-slate-700 dark:text-white/80 bg-white dark:bg-[#0d0c09] p-3.5 rounded-xl border border-slate-200 dark:border-white/10 max-h-48 overflow-y-auto">
+                    {activeFile.preview}
+                    {activeFile.size > activeFile.preview.length ? "\n..." : ""}
+                  </pre>
+                );
+              })()}
+            </div>
+          )}
 
           {/* ── Test Cases Tab ── */}
           {activeTab === "test-cases" && results.length > 0 && (
@@ -1110,9 +1019,7 @@ function AIGeneratorPage() {
                     index={idx}
                     isSaved={savedBddIds.includes(scenario.id)}
                     onSaveAsTestCase={handleSaveBDDScenario}
-                    onUpdate={(updated) =>
-                      setBddScenarios((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
-                    }
+                    onUpdate={updateBddScenario}
                   />
                 ))}
               </div>
