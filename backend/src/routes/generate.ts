@@ -79,9 +79,14 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
 
     // 3. Fetch GitHub Context
     let codeContext = '';
+    let githubFiles: Array<{ path: string; size: number; preview: string }> = [];
+    let githubTotalChars = 0;
     const repoInfo = GitHubService.parseUrl(project.repo_url);
     if (repoInfo) {
-      codeContext = await GitHubService.getProjectContext(repoInfo.owner, repoInfo.repo);
+      const detailed = await GitHubService.getProjectContextDetailed(repoInfo.owner, repoInfo.repo);
+      codeContext = detailed.context;
+      githubFiles = detailed.files;
+      githubTotalChars = detailed.totalChars;
     }
 
     // 4. Update status to 'Analyzing'
@@ -126,6 +131,8 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
         cases: normalizedCases,
         github_context_fetched: !!codeContext,
         repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+        github_files: githubFiles,
+        github_total_chars: githubTotalChars,
       });
     }
 
@@ -211,6 +218,8 @@ router.post('/', authenticate, async (req: Request, res: Response) => {
       cases: insertedCases || normalizedCases,
       github_context_fetched: !!codeContext,
       repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+      github_files: githubFiles,
+      github_total_chars: githubTotalChars,
     });
 
   // 10. Slack Notification (Background)
@@ -258,9 +267,14 @@ router.post('/bdd', authenticate, async (req: Request, res: Response) => {
 
     // Fetch GitHub Context
     let codeContext = '';
+    let githubFiles: Array<{ path: string; size: number; preview: string }> = [];
+    let githubTotalChars = 0;
     const repoInfo = GitHubService.parseUrl(project.repo_url);
     if (repoInfo) {
-      codeContext = await GitHubService.getProjectContext(repoInfo.owner, repoInfo.repo);
+      const detailed = await GitHubService.getProjectContextDetailed(repoInfo.owner, repoInfo.repo);
+      codeContext = detailed.context;
+      githubFiles = detailed.files;
+      githubTotalChars = detailed.totalChars;
     }
 
     // Generate BDD scenarios (not saved to DB)
@@ -271,6 +285,8 @@ router.post('/bdd', authenticate, async (req: Request, res: Response) => {
       scenarios: bddResult.scenarios,
       github_context_fetched: !!codeContext,
       repo_name: repoInfo ? `${repoInfo.owner}/${repoInfo.repo}` : null,
+      github_files: githubFiles,
+      github_total_chars: githubTotalChars,
       requirement_count: (requirements || []).length,
     });
 

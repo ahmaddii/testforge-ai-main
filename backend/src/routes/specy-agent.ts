@@ -61,6 +61,109 @@ function saveFallbackSessions(sessions: StoredSpecySession[]) {
   }
 }
 
+/** Load persisted server-side conversation memory for a given conversation_id. */
+async function loadServerConversationHistory(
+  conversationId: string,
+  userId: string,
+): Promise<Array<{ role: string; content: string }>> {
+  if (!conversationId) return [];
+  try {
+    const { data, error } = await supabase
+      .from('specy_chat_sessions')
+      .select('messages')
+      .eq('id', conversationId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (!error && Array.isArray(data?.messages) && data.messages.length > 0) {
+      return data.messages
+        .slice(-20)
+        .filter((m: any) => m && typeof m.content === 'string')
+        .map((m: any) => ({ role: String(m.role || 'user'), content: m.content.slice(0, 1500) }));
+    }
+  } catch {}
+
+  const all = getFallbackSessions();
+  const found = all.find((s) => s.id === conversationId && s.user_id === userId);
+  if (found && Array.isArray(found.messages)) {
+    return found.messages
+      .slice(-20)
+      .filter((m: any) => m && typeof m.content === 'string')
+      .map((m: any) => ({ role: String(m.role || 'user'), content: m.content.slice(0, 1500) }));
+  }
+  return [];
+}
+
+/** Persist the latest user + assistant turn to server-side conversation memory. */
+async function persistConversationTurn(params: {
+  conversationId: string;
+  userId: string;
+  projectId: string | null;
+  userMessage: string;
+  assistantReply: string;
+  priorHistory: Array<{ role: string; content: string }>;
+}) {
+  const { conversationId, userId, projectId, userMessage, assistantReply, priorHistory } = params;
+  if (!conversationId || !assistantReply) return;
+
+  const now = new Date().toISOString();
+  const updatedMessages = [
+    ...priorHistory.slice(-38),
+    { role: 'user', content: userMessage, timestamp: now },
+    { role: 'assistant', content: assistantReply, timestamp: now },
+  ];
+  const title =
+    priorHistory.find((m) => m.role === 'user')?.content?.slice(0, 60) ||
+    userMessage.slice(0, 60) ||
+    'Specy QA Session';
+
+  const sessionData: StoredSpecySession = {
+    id: conversationId,
+    user_id: userId,
+    project_id: projectId,
+    title,
+    messages: updatedMessages,
+    created_at: now,
+    updated_at: now,
+  };
+
+  try {
+    await supabase.from('specy_chat_sessions').upsert({
+      id: sessionData.id,
+      user_id: sessionData.user_id,
+      project_id: sessionData.project_id,
+      title: sessionData.title,
+      messages: sessionData.messages,
+      updated_at: sessionData.updated_at,
+    });
+  } catch {}
+
+  const all = getFallbackSessions();
+  const idx = all.findIndex((s) => s.id === conversationId);
+  if (idx >= 0) {
+    sessionData.created_at = all[idx].created_at || now;
+    all[idx] = sessionData;
+  } else {
+    all.unshift(sessionData);
+  }
+  saveFallbackSessions(all.slice(0, 50));
+}
+
+/** Augment short or anaphoric follow-up questions with recent conversation context for better RAG recall. */
+function buildMemoryAwareRetrievalQuery(
+  message: string,
+  history: Array<{ role: string; content: string }>,
+): string {
+  const isFollowUp =
+    message.length < 70 ||
+    /\b(it|that|this|them|those|these|the\s+(?:first|second|third|last|previous)|above|earlier|more\s+detail|elaborate|why\s+did\s+it)\b/i.test(
+      message,
+    );
+  if (!isFollowUp || history.length === 0) return message;
+  const lastUser = [...history].reverse().find((m) => m.role === 'user')?.content;
+  if (!lastUser) return message;
+  return `${lastUser.slice(0, 220)} | Follow-up: ${message}`;
+}
+
 const router = Router();
 
 function readJsonArrayFallback(filename: string): any[] {
@@ -83,7 +186,16 @@ function writeJsonArrayFallback(filename: string, items: any[]) {
   }
 }
 
-/** Keyword-overlap RAG fallback when pgvector is uninitialized or returns zero semantic matches. */
+const LEXICAL_STOPWORDS = new Set([
+  'the', 'and', 'for', 'what', 'are', 'with', 'how', 'from', 'this', 'that',
+  'have', 'has', 'had', 'can', 'you', 'about', 'show', 'tell', 'list', 'all',
+  'our', 'your', 'please', 'does', 'did', 'was', 'were', 'been', 'into',
+  'will', 'would', 'could', 'should', 'there', 'their', 'they', 'them', 'any',
+  'not', 'but', 'just', 'get', 'give', 'find', 'check', 'explain', 'summary',
+]);
+
+/** Keyword-overlap RAG fallback when pgvector is uninitialized or returns zero semantic matches.
+ *  Strictly requires at least one meaningful lexical hit so unrelated records are NEVER injected as fake evidence. */
 function keywordRetrieveFallback(
   query: string,
   collections: Array<{ source_type: SpecySourceMetadata['source_type'] | string; rows: any[]; titleKey: string; textKeys: string[] }>,
@@ -95,9 +207,13 @@ function keywordRetrieveFallback(
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, ' ')
         .split(/\s+/)
-        .filter((w) => w.length > 2),
+        .filter((w) => w.length > 2 && !LEXICAL_STOPWORDS.has(w)),
     ),
   );
+  if (tokens.length === 0) {
+    return { sources: [], contextText: '' };
+  }
+
   const scored: Array<{ source: SpecySourceMetadata; snippet: string; score: number }> = [];
 
   for (const col of collections) {
@@ -110,21 +226,21 @@ function keywordRetrieveFallback(
       for (const tok of tokens) {
         if (haystack.includes(tok)) hits++;
       }
-      const sim = tokens.length > 0 ? Math.min(0.95, 0.4 + (hits / Math.max(2, tokens.length)) * 0.55) : 0.6;
-      if (hits > 0 || scored.length < limit) {
-        scored.push({
-          score: hits > 0 ? 10 + hits : 0.1,
-          snippet: `${col.source_type.toUpperCase()} "${title}": ${body.slice(0, 320)}`,
-          source: {
-            id: String(row.id),
-            title,
-            source_type: col.source_type as any,
-            similarity: Number(sim.toFixed(2)),
-            project_id: row.project_id || null,
-            snippet: body.slice(0, 220),
-          },
-        });
-      }
+      if (hits === 0) continue;
+
+      const sim = Math.min(0.95, 0.45 + (hits / Math.max(2, tokens.length)) * 0.5);
+      scored.push({
+        score: hits / tokens.length + (title.toLowerCase().includes(tokens[0]) ? 0.25 : 0),
+        snippet: `[${col.source_type.toUpperCase()} | ID: ${row.id}] "${title}": ${body.slice(0, 320)}`,
+        source: {
+          id: String(row.id),
+          title,
+          source_type: col.source_type as any,
+          similarity: Number(sim.toFixed(2)),
+          project_id: row.project_id || null,
+          snippet: body.slice(0, 220),
+        },
+      });
     }
   }
 
@@ -133,6 +249,51 @@ function keywordRetrieveFallback(
   return {
     sources: top.map((t) => t.source),
     contextText: top.map((t) => t.snippet).join('\n\n'),
+  };
+}
+
+/** Deterministic post-generation grounding verifier to catch hallucinated UUIDs or false execution claims. */
+function verifySpecyGrounding(params: {
+  reply: string;
+  workspaceContext: Record<string, unknown>;
+  sources: SpecySourceMetadata[];
+  mode: string;
+}): {
+  reply: string;
+  verified: boolean;
+  unverified_ids_detected: string[];
+  execution_claim_flagged: boolean;
+} {
+  let reply = params.reply;
+  const knownText = `${JSON.stringify(params.workspaceContext)} ${JSON.stringify(params.sources)}`.toLowerCase();
+
+  // 1. Check every UUID mentioned in the reply against known workspace context & retrieved sources
+  const uuidMatches = Array.from(
+    new Set(reply.match(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi) || []),
+  );
+  const unverifiedIds = uuidMatches.filter((id) => !knownText.includes(id.toLowerCase()));
+  if (unverifiedIds.length > 0) {
+    for (const badId of unverifiedIds) {
+      reply = reply.replace(new RegExp(badId, 'gi'), '[unverified-id-removed]');
+    }
+    reply += `\n\n> ⚠️ **Grounding Notice:** ${unverifiedIds.length} unverified record ID(s) not present in your live workspace were automatically removed.`;
+  }
+
+  // 2. Catch false test-execution claims during non-execution standard chat turns
+  const executionClaimFlagged =
+    params.mode === 'standard_chat' &&
+    /\b(?:i\s+(?:just\s+)?(?:ran|executed)\s+(?:all\s+|the\s+)?(?:playwright|test\s+cases|test\s+suite)|playwright\s+run\s+(?:completed|finished)\s+just\s+now)\b/i.test(
+      reply,
+    );
+  if (executionClaimFlagged) {
+    reply += `\n\n> ℹ️ **Execution Verification:** No Playwright test run was triggered during this chat turn. To execute tests live, ask *"Run all test cases"*.`;
+  }
+
+  return {
+    reply,
+    verified: unverifiedIds.length === 0 && !executionClaimFlagged,
+    unverified_ids_detected: unverifiedIds,
+    execution_claim_flagged: executionClaimFlagged,
   };
 }
 
@@ -404,12 +565,20 @@ async function handleSpecyChat(
   }
 
   const qaTools = req.body?.qa_tools || {};
-  const chatHistory: Array<{ role: string; content: string }> = Array.isArray(req.body?.history)
+  const conversationId: string =
+    typeof req.body?.conversation_id === 'string' && req.body.conversation_id.trim()
+      ? req.body.conversation_id.trim()
+      : `specy-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  const clientHistory: Array<{ role: string; content: string }> = Array.isArray(req.body?.history)
     ? req.body.history
-        .slice(-10)
+        .slice(-20)
         .filter((m: any) => m && typeof m.content === 'string')
         .map((m: any) => ({ role: String(m.role || 'user'), content: m.content.slice(0, 1500) }))
     : [];
+  const serverHistory = await loadServerConversationHistory(conversationId, (req as any).user!.id);
+  const chatHistory: Array<{ role: string; content: string }> =
+    serverHistory.length > clientHistory.length ? serverHistory : clientHistory;
 
   let classified: ClassifiedIntent = explicitMode
     ? { intent: explicitMode as any, confidence: 1.0, reasoning: 'Explicit endpoint mode' }
@@ -421,8 +590,9 @@ async function handleSpecyChat(
   const startStreamIfWanted = () => {
     if (wantsProgressStream && !progressStreamStarted) {
       res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
       res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
       res.flushHeaders?.();
       progressStreamStarted = true;
     }
@@ -1857,11 +2027,11 @@ All test cases are currently marked **Pending** and ready for Playwright executi
       table: string,
       allowedFields: string[],
       filterByProject = true,
-    ): Promise<Record<string, unknown>> => {
+    ): Promise<{ records: Record<string, unknown>[]; total_count: number; truncated?: boolean; unavailable?: boolean }> => {
       try {
         let query = supabase
           .from(table)
-          .select('*')
+          .select('*', { count: 'exact' })
           .in('user_id', ownerIds)
           .order('created_at', { ascending: false })
           .limit(30);
@@ -1870,8 +2040,8 @@ All test cases are currently marked **Pending** and ready for Playwright executi
           query = query.eq('project_id', projectId);
         }
 
-        const { data, error } = await query;
-        if (error) return { unavailable: true, records: [] };
+        const { data, error, count } = await query;
+        if (error) return { unavailable: true, total_count: 0, records: [] };
 
         const records = (data || []).map((record: Record<string, any>) => {
           const safeRecord: Record<string, unknown> = {};
@@ -1879,48 +2049,53 @@ All test cases are currently marked **Pending** and ready for Playwright executi
             if (record[field] !== undefined) {
               safeRecord[field] =
                 typeof record[field] === 'string'
-                  ? record[field].slice(0, 500)
+                  ? record[field].slice(0, 400)
                   : record[field];
             }
           }
           return safeRecord;
         });
 
-        return { records };
+        const totalCount = typeof count === 'number' ? count : records.length;
+        return {
+          total_count: totalCount,
+          truncated: totalCount > records.length,
+          records,
+        };
       } catch (err) {
-        return { unavailable: true, records: [] };
+        return { unavailable: true, total_count: 0, records: [] };
       }
     };
 
-    const readBddRecords = async (): Promise<Record<string, unknown>> => {
+    const readBddRecords = async (): Promise<{ records: Record<string, unknown>[]; total_count: number; truncated?: boolean }> => {
       try {
         let query = supabase
           .from('bdd_scenarios')
-          .select('*')
+          .select('*', { count: 'exact' })
           .in('user_id', ownerIds)
           .order('created_at', { ascending: false })
           .limit(30);
         if (projectId) query = query.eq('project_id', projectId);
-        const { data, error } = await query;
+        const { data, error, count } = await query;
         if (!error && Array.isArray(data)) {
-          return {
-            records: data.map((s: any) => ({
-              id: s.id,
-              project_id: s.project_id,
-              feature: s.feature,
-              title: s.title,
-              gherkin: String(s.gherkin || '').slice(0, 400),
-              priority: s.priority,
-              status: s.status,
-              approval_status: s.approval_status,
-            })),
-          };
+          const records = data.map((s: any) => ({
+            id: s.id,
+            project_id: s.project_id,
+            feature: s.feature,
+            title: s.title,
+            gherkin: String(s.gherkin || '').slice(0, 400),
+            priority: s.priority,
+            status: s.status,
+            approval_status: s.approval_status,
+          }));
+          const totalCount = typeof count === 'number' ? count : records.length;
+          return { total_count: totalCount, truncated: totalCount > records.length, records };
         }
       } catch {}
-      const fallback = readJsonArrayFallback('bdd_scenarios.json')
-        .filter((s) => ownerIds.includes(s.user_id) && (!projectId || s.project_id === projectId))
-        .slice(0, 30);
-      return { records: fallback };
+      const allFallback = readJsonArrayFallback('bdd_scenarios.json')
+        .filter((s) => ownerIds.includes(s.user_id) && (!projectId || s.project_id === projectId));
+      const records = allFallback.slice(0, 30);
+      return { total_count: allFallback.length, truncated: allFallback.length > records.length, records };
     };
 
     startStreamIfWanted();
@@ -1948,9 +2123,35 @@ All test cases are currently marked **Pending** and ready for Playwright executi
       readScopedRecords('requirements', ['id', 'project_id', 'title', 'description', 'priority', 'status', 'created_at']),
     ]);
 
+    const tcRecords = testCasesSrc.records as any[];
+    const defectRecords = defectsSrc.records as any[];
+    const planRecords = testPlansSrc.records as any[];
+
     const workspaceContext: Record<string, unknown> = {
       project_filter: projectId || 'all_accessible_projects',
       project_name: targetProject?.name || 'All Projects',
+      workspace_summary: {
+        total_projects: projectsSrc.total_count,
+        total_requirements: reqsSrc.total_count,
+        total_test_cases: testCasesSrc.total_count,
+        test_cases_loaded_breakdown: {
+          passed: tcRecords.filter((t) => t.status === 'Passed').length,
+          failed: tcRecords.filter((t) => t.status === 'Failed').length,
+          pending: tcRecords.filter((t) => t.status === 'Pending').length,
+        },
+        total_bdd_scenarios: bddScenariosSrc.total_count,
+        total_defects: defectsSrc.total_count,
+        open_defects_loaded: defectRecords.filter((d) => d.status === 'Open' || d.status === 'In Progress').length,
+        total_test_plans: testPlansSrc.total_count,
+        test_plans_loaded_breakdown: {
+          planned: planRecords.filter((p) => p.status === 'Planned').length,
+          in_progress: planRecords.filter((p) => p.status === 'In Progress').length,
+          completed: planRecords.filter((p) => p.status === 'Completed').length,
+        },
+        total_releases: releasesSrc.total_count,
+        total_execution_runs: runsSrc.total_count,
+        total_environments: environmentsSrc.total_count,
+      },
       projects: projectsSrc,
       environments: environmentsSrc,
       releases: releasesSrc,
@@ -1964,16 +2165,17 @@ All test cases are currently marked **Pending** and ready for Playwright executi
 
     let retrievedContext = '';
     let sources: SpecySourceMetadata[] = [];
+    const retrievalQuery = buildMemoryAwareRetrievalQuery(message, chatHistory);
 
     if (qaTools.rag_grounding !== false) {
       try {
         sendProgress({ type: 'progress', message: 'Searching semantic RAG index across workspace artifacts…' });
         await refreshWorkspaceRAGForChat({ ownerIds, projectId });
         const retrieval = await retrieveEvidence({
-          query: message,
+          query: retrievalQuery,
           ownerIds,
           projectId,
-          minSimilarity: 0.5,
+          minSimilarity: 0.58,
           limit: 6,
         });
         retrievedContext = retrieval.contextText;
@@ -1984,7 +2186,7 @@ All test cases are currently marked **Pending** and ready for Playwright executi
 
       if (sources.length === 0) {
         const lexical = keywordRetrieveFallback(
-          message,
+          retrievalQuery,
           [
             { source_type: 'requirement', rows: (reqsSrc.records as any[]) || [], titleKey: 'title', textKeys: ['description', 'priority', 'status'] },
             { source_type: 'test_case', rows: (testCasesSrc.records as any[]) || [], titleKey: 'title', textKeys: ['module', 'steps', 'expected', 'status'] },
@@ -2017,6 +2219,9 @@ All test cases are currently marked **Pending** and ready for Playwright executi
         workspaceContext: compactPayload(workspaceContext),
         retrievedContext,
         history: chatHistory,
+        onChunk: progressStreamStarted
+          ? (delta) => sendProgress({ type: 'token', delta })
+          : undefined,
       });
       reply = answer.reply;
       modelUsed = `gemini:${answer.model}`;
@@ -2030,12 +2235,37 @@ All test cases are currently marked **Pending** and ready for Playwright executi
       return res.status(503).json({ error: errorMessage, sources, project_id: projectId });
     }
 
-    return sendFinal({
+    const groundingCheck = verifySpecyGrounding({
       reply,
+      workspaceContext,
+      sources,
+      mode: 'standard_chat',
+    });
+
+    await persistConversationTurn({
+      conversationId,
+      userId,
+      projectId,
+      userMessage: message,
+      assistantReply: groundingCheck.reply,
+      priorHistory: chatHistory,
+    }).catch((err) => console.warn('[Specy Memory] Failed to persist turn:', err));
+
+    return sendFinal({
+      reply: groundingCheck.reply,
+      conversation_id: conversationId,
+      memory_turns: Math.floor((chatHistory.length + 2) / 2),
       agent: 'Specy',
       mode: 'standard_chat',
       suggested_actions: buildSuggestedActions('standard_chat', targetProject?.name),
       sources,
+      grounding: {
+        strict_mode: true,
+        verified: groundingCheck.verified,
+        source_count: sources.length,
+        unverified_ids_detected: groundingCheck.unverified_ids_detected,
+        execution_claim_flagged: groundingCheck.execution_claim_flagged,
+      },
       model_used: modelUsed,
       project_id: projectId,
     });

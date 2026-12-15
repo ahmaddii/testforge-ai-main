@@ -114,35 +114,62 @@ export class GitHubService {
   }
 
   /**
-   * Fetches core project files to provide context for AI
+   * Fetches core project files to provide context for AI, returning both the prompt string and file metadata
    */
-  static async getProjectContext(owner: string, repo: string): Promise<string> {
+  static async getProjectContextDetailed(owner: string, repo: string): Promise<{
+    context: string;
+    files: Array<{ path: string; size: number; preview: string }>;
+    totalChars: number;
+  }> {
     const tree = await this.getFileTree(owner, repo);
-    if (!tree || tree.length === 0) return "";
+    if (!tree || tree.length === 0) return { context: "", files: [], totalChars: 0 };
 
     // Prioritize high-value files for context
     const priorityFiles = tree.filter(f => {
       const p = f.path.toLowerCase();
+      if (p.includes('node_modules/') || p.includes('dist/') || p.includes('build/') || p.endsWith('package-lock.json') || p.endsWith('yarn.lock')) {
+        return false;
+      }
       return (
         p === 'package.json' ||
         p === 'readme.md' ||
+        p === 'index.html' ||
         p.includes('src/app') ||
         p.endsWith('.tsx') ||
         p.endsWith('.jsx') ||
-        p.endsWith('.ts')
+        p.endsWith('.ts') ||
+        p.endsWith('.js') ||
+        p.endsWith('.html') ||
+        p.endsWith('.css') ||
+        p.endsWith('.py')
       );
     }).slice(0, 10); // Take top 10 files to avoid context bloating
 
     let context = '';
+    const files: Array<{ path: string; size: number; preview: string }> = [];
     for (const file of priorityFiles) {
-      if (file.type === 'blob') {
+      if (file.type === 'file' || file.type === 'blob') {
         const content = await this.getFileContent(owner, repo, file.path);
         if (content) {
-          context += `\n--- File: ${file.path} ---\n${content}\n`;
+          const slice = content.slice(0, 6000);
+          context += `\n--- File: ${file.path} ---\n${slice}\n`;
+          files.push({
+            path: file.path,
+            size: content.length,
+            preview: content.slice(0, 400),
+          });
         }
       }
     }
 
+    return { context, files, totalChars: context.length };
+  }
+
+  /**
+   * Fetches core project files to provide context for AI
+   */
+  static async getProjectContext(owner: string, repo: string): Promise<string> {
+    const { context } = await this.getProjectContextDetailed(owner, repo);
     return context;
   }
 }
