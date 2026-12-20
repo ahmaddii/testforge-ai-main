@@ -128,7 +128,7 @@ const navGroups: Array<{ title: string; items: NavItem[] }> = [
       { to: "/app/specy", label: "Specy AI Agent", icon: GrayAgent },
       { to: "/app/executed-tests", label: "Executed Tests", icon: ClipboardCheck },
       { to: "/app/ai-generator", label: "AI Test Generator", icon: GeminiIcon, pro: true, requiredFeature: "aiTestGenerator", moduleBadge: "M1" },
-      { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles },
+      { to: "/app/ai-review", label: "AI Test Review", icon: Sparkles, moduleBadge: "M1" },
       { to: "/app/bdd-scenarios", label: "BDD Scenarios", icon: BookOpen, moduleBadge: "M2" },
       { to: "/app/test-cases", label: "Test Cases", icon: FlaskConical, moduleBadge: "M2" },
       { to: "/app/runs", label: "Manual AI Runs", icon: Activity },

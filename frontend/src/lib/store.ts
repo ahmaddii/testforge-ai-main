@@ -326,6 +326,7 @@ interface AppState {
   deleteExecutionRun: (id: string) => Promise<void>;
   signOffRelease: (id: string) => Promise<void>;
   addRelease: (rel: { version: string; title: string; release_date: string; project_id?: string }) => Promise<void>;
+  updateRelease: (id: string, updates: Partial<ReleaseMilestone>) => Promise<void>;
   deleteRelease: (id: string) => Promise<void>;
   addEnvironment: (env: { name: string; type: any; url: string; project_id?: string }) => Promise<void>;
   deleteEnvironment: (id: string) => Promise<void>;
@@ -473,6 +474,13 @@ export const useApp = create<AppState>()(
           actor_avatar: curUser?.avatar || '',
           actor_email: curUser?.email || ''
         }).catch(() => { });
+        get().fetchData();
+      },
+      updateRelease: async (id, updates) => {
+        set((state) => ({
+          releases: state.releases.map((r) => (r.id === id ? { ...r, ...updates } : r)),
+        }));
+        await api.patch(`/releases/${id}`, updates).catch(() => { });
         get().fetchData();
       },
       addRelease: async (rel) => {
