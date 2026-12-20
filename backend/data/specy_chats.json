@@ -1,5 +1,33 @@
 [
   {
+    "id": "specy-1797326043866-xclh3",
+    "user_id": "54bb8f7f-a258-4058-a39e-34ad60b58014",
+    "project_id": null,
+    "title": "hi",
+    "messages": [
+      {
+        "role": "user",
+        "content": "hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hi! I’m Specy. I can help with your requirements, test cases, defects, and Playwright runs. What are you working on?"
+      },
+      {
+        "role": "user",
+        "content": "who are you",
+        "timestamp": "2026-12-20T08:41:28.483Z"
+      },
+      {
+        "role": "assistant",
+        "content": "I am **Specy**, your autonomous Principal QA & Software Engineering RAG Agent inside **Speclane**, powered by Gemini, vector RAG, and live Playwright automation.\n\n---\n\n### What I Can Do For You\n1. **Run Playwright Test Suites**: Trigger automated end-to-end tests across staging, local (`http://localhost:8081/`), or production (`https://vehloom.vercel.app/`).\n2. **Inspect Live URLs**: Use headless Chromium and visual AI to analyze your application's UI and layout.\n3. **Forensic Failure Analysis**: Analyze Playwright traces, console logs, and visual screenshots to diagnose failed test runs.\n4. **AI Test Review & Gap Audit**: Audit existing test coverage for gaps, edge cases, and duplicates.\n5. **Generate QA Artifacts**: Draft and save Test Cases, BDD Gherkin scenarios, and Requirements directly to your workspace.\n6. **Defect Management**: Create, track, and manage defect reports with severity and linked requirements.\n\n---\n\n### Current Workspace Snapshot (`All Projects`)\n* **Projects**: 2 (`vehloom`, `Vehlloom ai art`)\n* **Requirements**: 2\n* **Test Cases**: 20 total (1 Passed, 6 Failed, 13 Pending)\n* **BDD Scenarios**: 9\n* **Defects**: 1 total (0 open, 1 closed)\n* **Test Plans**: 2 (1 Planned, 1 In Progress)\n* **Execution Runs**: 1 recorded run (`First One` with 5 failures)\n\n---\n\n### How Can I Help You Today?\n* *\"Why did my test execution 'First One' fail?\"*\n* *\"Run all test cases on http://localhost:8081/\"*\n* *\"Inspect https://vehloom.vercel.app/\"*\n* *\"Review my test cases for gaps and duplicates\"*",
+        "timestamp": "2026-12-20T08:41:28.483Z"
+      }
+    ],
+    "created_at": "2026-12-20T08:41:28.483Z",
+    "updated_at": "2026-12-20T08:41:28.483Z"
+  },
+  {
     "id": "specy-1794500434578",
     "user_id": "c6f41b6f-de9e-4869-b519-69e5f41e6a71",
     "project_id": null,
